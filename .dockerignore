@@ -1,0 +1,11 @@
+.venv/
+.git/
+__pycache__/
+*.pyc
+bot.log
+bot/bot.db
+bot/temp/*
+.env
+.env.*
+.vscode/
+.DS_Store
