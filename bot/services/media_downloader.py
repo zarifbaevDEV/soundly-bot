@@ -58,34 +58,31 @@ class MediaDownloadResult:
 
 
 def extract_first_url(text: str) -> Optional[str]:
-    """Extract the first http(s) URL from a text message."""
+    """Find the first HTTP(S) URL in any text."""
     if not text:
         return None
-    match = re.search(r"https?://\S+", text.strip())
-    if not match:
-        return None
-    return match.group(0).rstrip(".,;:!?)")
+    m = re.search(r"https?://\S+", text)
+    if m:
+        return m.group(0).rstrip(".,;:!?)'\"")
+    return None
 
 
 def classify_url(url: str) -> str:
     """
-    Classify a URL into:
-    - 'blocked': SSRF / invalid
-    - 'instagram': Instagram URL (handled by instagram.py)
-    - 'drm': Spotify / Apple Music / etc.
-    - 'media': Supported public media URL (YouTube, TikTok, SoundCloud, Facebook, X, or direct media)
+    Classify a URL into one of:
+      - 'blocked': internal/private IP
+      - 'instagram': Instagram URL
+      - 'drm': DRM protected (Spotify, Apple Music, etc.)
+      - 'media': YouTube, TikTok, SoundCloud, Facebook, etc.
+      - 'unknown': Other open web URL
     """
-    if not url or _is_blocked_url(url):
+    if _is_blocked_url(url):
         return "blocked"
 
     if is_valid_instagram_url(url):
         return "instagram"
 
-    try:
-        host = (urlparse(url).hostname or "").lower()
-    except Exception:
-        return "blocked"
-
+    host = (urlparse(url).hostname or "").lower()
     for d in DRM_DOMAINS:
         if host == d or host.endswith("." + d):
             return "drm"
@@ -105,6 +102,8 @@ class MediaDownloader:
         Download audio track from a public URL (YouTube, TikTok, SoundCloud, FB, X, etc.)
         without downloading full 4K video when audio-only is available.
         """
+        import yt_dlp
+
         result = MediaDownloadResult()
 
         if _is_blocked_url(url):
@@ -123,33 +122,27 @@ class MediaDownloader:
         uid = uuid.uuid4().hex[:8]
         output_tpl = str(work_dir / f"src_{uid}.%(ext)s")
 
-        # Download best audio (or video if site has no separate audio stream) and limit to first 45s where possible
-        cmd = [
-            "yt-dlp",
-            "--no-warnings",
-            "--no-playlist",
-            "-f", "bestaudio/best",
-            "--max-filesize", "50M",
-            "--output", output_tpl,
-            "--no-simulate",
-            url,
-        ]
+        ydl_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": output_tpl,
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "max_filesize": 50 * 1024 * 1024,
+            "http_headers": {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+            },
+        }
+
+        def _do_download():
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                return ydl.extract_info(url, download=True)
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
-
-            if proc.returncode != 0:
-                err_txt = stderr.decode("utf-8", errors="replace").lower()
-                if any(k in err_txt for k in ("private", "login", "unavailable", "removed", "deleted", "404", "403")):
-                    result.is_unavailable = True
-                elif any(k in err_txt for k in ("nodename", "timed out", "connection", "network", "resolve")):
-                    result.is_network_error = True
-                result.error = err_txt[:200]
+            info = await asyncio.to_thread(_do_download)
+            if not info:
+                result.is_unavailable = True
+                result.error = "No media info extracted."
                 return result
 
             # Find downloaded file
@@ -168,6 +161,14 @@ class MediaDownloader:
             result.file_path = downloaded
             return result
 
+        except yt_dlp.utils.DownloadError as e:
+            err_txt = str(e).lower()
+            if any(k in err_txt for k in ("private", "login", "unavailable", "removed", "deleted", "404", "403")):
+                result.is_unavailable = True
+            elif any(k in err_txt for k in ("nodename", "timed out", "connection", "network", "resolve")):
+                result.is_network_error = True
+            result.error = err_txt[:200]
+            return result
         except asyncio.TimeoutError:
             result.is_network_error = True
             result.error = "Download timed out."

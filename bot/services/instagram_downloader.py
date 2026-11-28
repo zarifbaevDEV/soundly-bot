@@ -71,22 +71,79 @@ class InstagramDownloader:
         return result
 
     async def _resolve_url(self, url: str) -> str:
-        """Resolve short/share Instagram URLs to full target URLs."""
+        """Resolve short/share Instagram URLs to full canonical /reel/ or /p/ URLs."""
         if "/share/" not in url and "/s/" not in url:
+            # If already reel/p, clean query parameters
+            m = re.search(r"(https?://(?:www\.)?instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:reels?|p|tv)/[A-Za-z0-9_-]+)", url)
+            if m:
+                return f"{m.group(1)}/"
             return url
+
+        import aiohttp
+        import urllib.parse
+
+        # 1. First method: facebookexternalhit crawler (Meta's link preview crawler gets og:url cleanly without login wall)
         try:
-            import aiohttp
+            fb_headers = {
+                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            }
+            async with aiohttp.ClientSession(headers=fb_headers) as s:
+                async with s.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                    text = await resp.text(errors="replace")
+                    og_match = re.search(r"property=[\"\']og:url[\"\']\s+content=[\"\']([^\'\"]+)[\"\']", text)
+                    if og_match:
+                        target = og_match.group(1)
+                        sm = re.search(r"/(?:reel|reels|p)/([A-Za-z0-9_-]+)", target)
+                        if sm:
+                            resolved = f"https://www.instagram.com/reel/{sm.group(1)}/"
+                            logger.info(f"Resolved Instagram share link via og:url: {url} -> {resolved}")
+                            return resolved
+        except Exception as e:
+            logger.debug(f"fb crawler resolve failed for {url}: {e}")
+
+        # 2. Second method: Mobile User-Agent with allow_redirects=False (302 Location header)
+        try:
             headers = {
                 "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15",
             }
             async with aiohttp.ClientSession(headers=headers) as s:
+                async with s.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                    loc = resp.headers.get("Location")
+                    if loc:
+                        if "next=" in loc:
+                            qs = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)
+                            next_val = qs.get("next", [""])[0]
+                            sm = re.search(r"/(?:reel|reels|p)/([A-Za-z0-9_-]+)", next_val)
+                            if sm:
+                                resolved = f"https://www.instagram.com/reel/{sm.group(1)}/"
+                                logger.info(f"Resolved Instagram share link via next param: {url} -> {resolved}")
+                                return resolved
+                        sm = re.search(r"/(?:reel|reels|p)/([A-Za-z0-9_-]+)", loc)
+                        if sm:
+                            resolved = f"https://www.instagram.com/reel/{sm.group(1)}/"
+                            logger.info(f"Resolved Instagram share link via Location header: {url} -> {resolved}")
+                            return resolved
+
+                # 3. Third method: Follow redirect, check if final url or accounts/login
                 async with s.get(url, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                     resolved = str(resp.url)
-                    if "instagram.com" in resolved and "/share/" not in resolved:
-                        logger.info(f"Resolved Instagram share URL {url} -> {resolved}")
-                        return resolved
+                    if "accounts/login" in resolved:
+                        qs = urllib.parse.parse_qs(urllib.parse.urlparse(resolved).query)
+                        next_param = qs.get("next", [""])[0]
+                        sm = re.search(r"/(?:reel|reels|p)/([A-Za-z0-9_-]+)", next_param)
+                        if sm:
+                            res = f"https://www.instagram.com/reel/{sm.group(1)}/"
+                            logger.info(f"Resolved Instagram share link via redirect next: {url} -> {res}")
+                            return res
+                    else:
+                        sm = re.search(r"/(?:reel|reels|p)/([A-Za-z0-9_-]+)", resolved)
+                        if sm:
+                            res = f"https://www.instagram.com/reel/{sm.group(1)}/"
+                            return res
         except Exception as e:
             logger.debug(f"URL resolve failed for {url}: {e}")
+
         return url
 
     async def _download_with_ytdlp(self, url: str, user_id: int) -> DownloadResult:
@@ -103,6 +160,10 @@ class InstagramDownloader:
             "quiet": True,
             "no_warnings": True,
             "max_filesize": config.file_limit.max_video_size_bytes,
+            "http_headers": {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
         }
 
         def _do_download():
