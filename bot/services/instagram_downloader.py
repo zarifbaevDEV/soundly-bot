@@ -90,94 +90,51 @@ class InstagramDownloader:
         return url
 
     async def _download_with_ytdlp(self, url: str, user_id: int) -> DownloadResult:
-        """Download using yt-dlp."""
-        import os
-        import shutil
-        import json
-        import static_ffmpeg
-
-        static_ffmpeg.add_paths()
-        ffmpeg_bin = shutil.which("ffmpeg")
-        ffmpeg_dir = os.path.dirname(ffmpeg_bin) if ffmpeg_bin else None
+        """Download using yt_dlp Python API in a thread for maximum reliability."""
+        import yt_dlp
 
         result = DownloadResult()
         user_dir = file_manager.create_user_temp_dir(user_id)
         output_template = str(user_dir / "%(id)s.%(ext)s")
 
-        cmd = [
-            "yt-dlp",
-            "--no-warnings",
-            "--no-playlist",
-            "--merge-output-format", "mp4",
-            "-f", "bestvideo+bestaudio/best",
-            "--output", output_template,
-            "--print-json",
-            "--no-simulate",
-        ]
-        if ffmpeg_dir:
-            cmd.extend(["--ffmpeg-location", ffmpeg_dir])
-        cmd.append(url)
+        ydl_opts = {
+            "format": "best",
+            "outtmpl": output_template,
+            "quiet": True,
+            "no_warnings": True,
+            "max_filesize": config.file_limit.max_video_size_bytes,
+        }
+
+        def _do_download():
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                return info
 
         try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                env=os.environ.copy(),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(), timeout=120
-            )
-
-            if process.returncode != 0:
-                stderr_text = stderr.decode("utf-8", errors="replace")
-                if "private" in stderr_text.lower() or "login" in stderr_text.lower():
-                    result.is_private = True
-                    result.error = "Content is private."
-                else:
-                    result.error = f"yt-dlp failed: {stderr_text[:200]}"
+            info = await asyncio.to_thread(_do_download)
+            if not info:
+                result.error = "No info extracted."
                 return result
 
-            # Parse JSON output
-            stdout_text = stdout.decode("utf-8", errors="replace").strip()
-            json_lines = [line for line in stdout_text.split("\n") if line.strip().startswith("{")]
-            if json_lines:
-                info = json.loads(json_lines[-1])
-            else:
-                info = {}
+            # Find the downloaded file
+            video_id = info.get("id", "")
+            ext = info.get("ext", "mp4")
+            downloaded_file = user_dir / f"{video_id}.{ext}"
 
-            # Find video file in user_dir
-            downloaded_file = None
-            video_files = [f for f in user_dir.iterdir() if f.suffix in (".mp4", ".mkv", ".webm")]
-            audio_files = [f for f in user_dir.iterdir() if f.suffix in (".m4a", ".aac", ".opus", ".mp3")]
+            if not downloaded_file.exists():
+                downloaded_file = user_dir / f"{video_id}.mp4"
 
-            # If separated video + audio streams were downloaded without merge, merge them now
-            if video_files and audio_files and ffmpeg_bin:
-                merged_path = user_dir / "merged_video.mp4"
-                merge_cmd = [
-                    ffmpeg_bin, "-y",
-                    "-i", str(video_files[0]),
-                    "-i", str(audio_files[0]),
-                    "-c:v", "copy", "-c:a", "aac",
-                    str(merged_path),
-                ]
-                mproc = await asyncio.create_subprocess_exec(
-                    *merge_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                )
-                await mproc.communicate()
-                if merged_path.exists() and merged_path.stat().st_size > 0:
-                    downloaded_file = merged_path
-
-            if not downloaded_file and video_files:
-                # Pick the largest video file
-                video_files.sort(key=lambda f: f.stat().st_size, reverse=True)
-                downloaded_file = video_files[0]
+            if not downloaded_file.exists():
+                # Search for any video file in user_dir
+                for f in user_dir.iterdir():
+                    if f.suffix in (".mp4", ".mkv", ".webm") and f.is_file():
+                        downloaded_file = f
+                        break
 
             if not downloaded_file or not downloaded_file.exists():
                 result.error = "Downloaded file not found."
                 return result
 
-            # Check file size
             file_size = file_manager.get_file_size(downloaded_file)
             if file_size > config.file_limit.max_video_size_bytes:
                 result.error = "file_too_large"
@@ -185,16 +142,8 @@ class InstagramDownloader:
                 await file_manager.cleanup_file(downloaded_file)
                 return result
 
-            # Look for thumbnail
-            thumb_path = None
-            for f in user_dir.iterdir():
-                if f.suffix in (".jpg", ".jpeg", ".webp"):
-                    thumb_path = f
-                    break
-
             result.success = True
             result.file_path = downloaded_file
-            result.thumbnail_path = thumb_path
             result.title = info.get("title", "")
             result.track = info.get("track")
             result.artist = info.get("artist")
@@ -204,10 +153,24 @@ class InstagramDownloader:
             result.filesize = file_size
 
             logger.info(
-                f"Downloaded video: {downloaded_file.name}, "
-                f"size={file_size}, "
-                f"resolution={result.width}x{result.height}"
+                f"Downloaded Instagram video: {downloaded_file.name}, "
+                f"size={file_size}, duration={result.duration}"
             )
+            return result
+
+        except yt_dlp.utils.DownloadError as e:
+            err_msg = str(e).lower()
+            logger.warning(f"yt-dlp download error for {url}: {e}")
+            if "private" in err_msg or "login" in err_msg:
+                result.is_private = True
+                result.error = "Content is private."
+            else:
+                result.error = f"yt-dlp failed: {err_msg[:200]}"
+            return result
+        except Exception as e:
+            logger.error(f"Unexpected error downloading {url}: {e}")
+            result.error = str(e)
+            return result
 
         except asyncio.TimeoutError:
             result.error = "Download timed out."

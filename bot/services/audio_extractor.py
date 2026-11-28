@@ -2,10 +2,38 @@
 
 import asyncio
 import logging
+import os
+import shutil
 from pathlib import Path
 from typing import Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+
+def _get_ffmpeg() -> str:
+    """Find ffmpeg binary, activating static_ffmpeg if needed."""
+    path = shutil.which("ffmpeg")
+    if not path:
+        try:
+            import static_ffmpeg
+            static_ffmpeg.add_paths()
+            path = shutil.which("ffmpeg")
+        except Exception:
+            pass
+    return path or "ffmpeg"
+
+
+def _get_ffprobe() -> str:
+    """Find ffprobe binary, activating static_ffmpeg if needed."""
+    path = shutil.which("ffprobe")
+    if not path:
+        try:
+            import static_ffmpeg
+            static_ffmpeg.add_paths()
+            path = shutil.which("ffprobe")
+        except Exception:
+            pass
+    return path or "ffprobe"
 
 
 class AudioExtractor:
@@ -14,7 +42,7 @@ class AudioExtractor:
     async def has_audio_stream(self, file_path: Path) -> bool:
         """Check whether the media file contains at least one audio stream."""
         cmd = [
-            "ffprobe",
+            _get_ffprobe(),
             "-v", "quiet",
             "-select_streams", "a:0",
             "-show_entries", "stream=codec_type",
@@ -23,7 +51,7 @@ class AudioExtractor:
         ]
         try:
             proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                *cmd, env=os.environ.copy(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
             return proc.returncode == 0 and "audio" in stdout.decode().lower()
@@ -76,20 +104,9 @@ class AudioExtractor:
         duration: Optional[int] = None,
         start_time: float = 0.0,
     ) -> bool:
-        """
-        Extract audio from a video file.
-
-        Args:
-            video_path: Path to the input video file.
-            output_path: Path for the output audio file.
-            duration: Max duration in seconds (None for full audio).
-            start_time: Start time offset in seconds.
-
-        Returns:
-            True if extraction was successful.
-        """
+        """Extract audio from a video file using FFmpeg."""
         cmd = [
-            "ffmpeg",
+            _get_ffmpeg(),
             "-y",
             "-i", str(video_path),
             "-ss", str(start_time),
@@ -110,6 +127,7 @@ class AudioExtractor:
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
+                env=os.environ.copy(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -140,16 +158,10 @@ class AudioExtractor:
         output_dir: Path,
         offset_ratio: float = 0.25,
     ) -> Optional[Path]:
-        """
-        Extract an audio segment optimized for music recognition.
-
-        Takes a segment from the video (default ~25% in) for best results.
-        """
-        # First, get the video duration
+        """Extract an audio segment optimized for music recognition."""
         duration = await self._get_duration(video_path)
 
-        # Calculate optimal segment
-        segment_duration = min(20, max(10, int(duration)))  # 10-20 seconds
+        segment_duration = min(20, max(10, int(duration)))
         if duration > 15:
             start_time = max(0.0, min(duration * offset_ratio, duration - segment_duration))
         else:
@@ -175,14 +187,14 @@ class AudioExtractor:
         """Create a tempo-adjusted copy of WAV audio for recognizing slowed/sped-up tracks."""
         output_path = audio_path.with_name(f"{audio_path.stem}_t{int(tempo * 100)}.wav")
         cmd = [
-            "ffmpeg", "-y", "-i", str(audio_path),
+            _get_ffmpeg(), "-y", "-i", str(audio_path),
             "-af", f"atempo={tempo}",
             "-ac", "1", "-ar", "44100", "-acodec", "pcm_s16le",
             str(output_path),
         ]
         try:
             proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                *cmd, env=os.environ.copy(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             await asyncio.wait_for(proc.communicate(), timeout=20)
             if proc.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
@@ -194,7 +206,7 @@ class AudioExtractor:
     async def _get_duration(self, file_path: Path) -> float:
         """Get media file duration in seconds."""
         cmd = [
-            "ffprobe",
+            _get_ffprobe(),
             "-v", "quiet",
             "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1",
@@ -204,6 +216,7 @@ class AudioExtractor:
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
+                env=os.environ.copy(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
