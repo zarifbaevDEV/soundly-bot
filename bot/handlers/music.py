@@ -1,0 +1,337 @@
+"""Handler for music — search, recognize, download audio, send."""
+
+import asyncio
+import html
+import logging
+import uuid
+from typing import Dict, List
+
+from aiogram import F, Router
+from aiogram.types import CallbackQuery, Message
+
+from bot.database.models import ProcessingStatus, RequestType
+from bot.database.repositories import MusicHistoryRepository, RequestRepository, UserRepository
+from bot.handlers.instagram import get_pending_url
+from bot.i18n import t
+from bot.keyboards.inline import get_track_list_keyboard, get_no_music_keyboard
+from bot.services.audio_extractor import audio_extractor
+from bot.services.instagram_downloader import instagram_downloader
+from bot.services.music_recognition import music_recognition
+from bot.services.music_search import music_search
+from bot.services.youtube_downloader import YouTubeTrack, youtube_downloader
+from bot.services.telegram_sender import TelegramSender
+from bot.utils.file_manager import file_manager
+
+logger = logging.getLogger(__name__)
+router = Router(name="music")
+
+_sessions: Dict[str, List[YouTubeTrack]] = {}
+
+
+def _create_session(tracks: List[YouTubeTrack]) -> str:
+    sid = uuid.uuid4().hex[:8]
+    _sessions[sid] = tracks
+    if len(_sessions) > 500:
+        for k in list(_sessions.keys())[:100]:
+            _sessions.pop(k, None)
+    return sid
+
+
+def _get_track(session_id: str, index: int) -> YouTubeTrack | None:
+    tracks = _sessions.get(session_id)
+    if tracks and 0 <= index < len(tracks):
+        return tracks[index]
+    return None
+
+
+# ============================================================
+# SONG NAME SEARCH
+# ============================================================
+
+async def do_song_search(message: Message, telegram_id: int, query: str, lang: str) -> None:
+    """Search song by name, show results with numbered buttons."""
+    status_msg = await message.answer(t("searching_versions", lang))
+
+    try:
+        result = await music_search.search_by_name(query, max_results=5)
+
+        if not result.success or not result.tracks:
+            await status_msg.edit_text(t("music_not_found", lang))
+            return
+
+        session_id = _create_session(result.tracks)
+        tracks = result.tracks
+
+        # Format like @songfastbot
+        text = f"🎵 {html.escape(tracks[0].artist)} — {html.escape(tracks[0].title)}\n"
+        for i, tr in enumerate(tracks, 1):
+            text += f"\n<b>{i}. {html.escape(tr.title)}</b>  {tr.duration_formatted}"
+
+        await status_msg.edit_text(
+            text,
+            reply_markup=get_track_list_keyboard(tracks, lang, session_id),
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.error(f"Search error '{query}': {e}", exc_info=True)
+        try:
+            await status_msg.edit_text(t("music_error", lang))
+        except Exception:
+            pass
+
+
+# ============================================================
+# INSTAGRAM MUSIC RECOGNITION
+# ============================================================
+
+@router.callback_query(F.data.startswith("action:music:"))
+async def on_find_music(callback: CallbackQuery) -> None:
+    if not callback.from_user or not callback.data or not callback.message:
+        return
+
+    telegram_id = callback.from_user.id
+    url_hash = callback.data.split(":")[2]
+    url = get_pending_url(telegram_id, url_hash)
+    if not url:
+        lang = await UserRepository.get_language(telegram_id) or "uz"
+        await callback.answer(t("error_generic", lang), show_alert=True)
+        return
+
+    lang = await UserRepository.get_language(telegram_id) or "uz"
+    await callback.answer()
+
+    user = await UserRepository.get_or_create(telegram_id)
+    request = await RequestRepository.create(
+        user_id=user.id, instagram_url=url, request_type=RequestType.MUSIC,
+    )
+
+    await callback.message.edit_text(t("recognizing_music", lang))
+
+    try:
+        await RequestRepository.update_status(request.id, ProcessingStatus.PROCESSING)
+
+        # Download video
+        dl = await instagram_downloader.download_video(url, telegram_id)
+        if not dl.success:
+            err = "video_private" if dl.is_private else "video_error"
+            await callback.message.edit_text(t(err, lang))
+            await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message=dl.error)
+            return
+
+        # Extract audio & recognize (try 25% offset first, then 55% if needed)
+        user_dir = file_manager.create_user_temp_dir(telegram_id)
+        audio_path = await audio_extractor.extract_for_recognition(dl.file_path, user_dir, offset_ratio=0.25)
+        if not audio_path:
+            await callback.message.edit_text(t("music_error", lang))
+            await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message="Audio extraction failed")
+            return
+
+        recognition = await music_recognition.recognize(audio_path)
+        if not recognition.success and (dl.duration or 0) > 15:
+            audio_path_2 = await audio_extractor.extract_for_recognition(dl.file_path, user_dir, offset_ratio=0.55)
+            if audio_path_2:
+                recognition = await music_recognition.recognize(audio_path_2)
+
+        # Try tempo-normalized audio if Shazam missed slowed/sped-up phonk or TikTok remixes
+        if not recognition.success:
+            for tempo in (1.18, 0.85):
+                adj_path = await audio_extractor.adjust_tempo(audio_path, tempo)
+                if adj_path:
+                    recognition = await music_recognition.recognize(adj_path)
+                    if recognition.success:
+                        break
+
+        # Fallback to Instagram's own track/artist metadata if Shazam missed (e.g. slowed/cover/niche)
+        if not recognition.success and (dl.track or dl.artist):
+            recognition.success = True
+            recognition.artist = dl.artist or ""
+            recognition.title = dl.track or ""
+
+        if not recognition.success:
+            await callback.message.edit_text(t("music_not_found", lang), reply_markup=get_no_music_keyboard(lang))
+            await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message=recognition.error)
+            return
+
+        await MusicHistoryRepository.create(
+            user_id=user.id, artist=recognition.artist,
+            track_name=recognition.title, album=recognition.album, instagram_url=url,
+        )
+
+        # Search YouTube
+        await callback.message.edit_text(t("searching_versions", lang))
+        sr = await music_search.search_by_recognition(recognition.artist, recognition.title)
+
+        if not sr.success or not sr.tracks:
+            await callback.message.edit_text(
+                t("music_found", lang, artist=recognition.artist, title=recognition.title),
+            )
+            await RequestRepository.update_status(request.id, ProcessingStatus.COMPLETED)
+            return
+
+        session_id = _create_session(sr.tracks)
+        text = f"🎵 {html.escape(recognition.artist)} — {html.escape(recognition.title)}\n"
+        for i, tr in enumerate(sr.tracks, 1):
+            text += f"\n<b>{i}. {html.escape(tr.title)}</b>  {tr.duration_formatted}"
+
+        await callback.message.edit_text(
+            text,
+            reply_markup=get_track_list_keyboard(sr.tracks, lang, session_id),
+            parse_mode="HTML",
+        )
+        await RequestRepository.update_status(request.id, ProcessingStatus.COMPLETED)
+
+    except Exception as e:
+        logger.error(f"Music error {telegram_id}: {e}", exc_info=True)
+        try:
+            await callback.message.edit_text(t("music_error", lang))
+        except Exception:
+            pass
+        await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message=str(e))
+    finally:
+        await file_manager.cleanup_user_files(telegram_id)
+
+
+# ============================================================
+# DOWNLOAD AUDIO — numbered button click
+# ============================================================
+
+@router.callback_query(F.data.startswith("dlaudio:"))
+async def on_download_audio(callback: CallbackQuery) -> None:
+    if not callback.from_user or not callback.data or not callback.message:
+        return
+
+    telegram_id = callback.from_user.id
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        return
+
+    session_id, track_index = parts[1], int(parts[2])
+    track = _get_track(session_id, track_index)
+    if not track:
+        await callback.answer("❌", show_alert=True)
+        return
+
+    lang = await UserRepository.get_language(telegram_id) or "uz"
+    await callback.answer()
+
+    # Short status
+    status_msg = await callback.message.answer(f"⬇️ {html.escape(track.title)}...")
+
+    try:
+        track_url = track.url or f"https://www.youtube.com/watch?v={track.id}"
+        result = await youtube_downloader.download_audio(track_url, telegram_id)
+
+        if not result.success:
+            await status_msg.edit_text("❌")
+            return
+
+        sender = TelegramSender(callback.bot)
+        sent = await sender.send_audio(
+            chat_id=telegram_id,
+            audio_path=result.file_path,
+            title=result.title,
+            performer=result.artist,
+            duration=result.duration,
+        )
+
+        if sent:
+            await status_msg.delete()
+        else:
+            await status_msg.edit_text("❌")
+
+    except Exception as e:
+        logger.error(f"Audio dl error: {e}", exc_info=True)
+        try:
+            await status_msg.edit_text("❌")
+        except Exception:
+            pass
+    finally:
+        await file_manager.cleanup_user_files(telegram_id)
+
+
+# ============================================================
+# DOWNLOAD VIDEO — "Video" button
+# ============================================================
+
+@router.callback_query(F.data.startswith("dlvid:"))
+async def on_download_video_music(callback: CallbackQuery) -> None:
+    if not callback.from_user or not callback.data or not callback.message:
+        return
+
+    telegram_id = callback.from_user.id
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        return
+
+    session_id, track_index = parts[1], int(parts[2])
+    track = _get_track(session_id, track_index)
+    if not track:
+        await callback.answer("❌", show_alert=True)
+        return
+
+    lang = await UserRepository.get_language(telegram_id) or "uz"
+    await callback.answer()
+
+    status_msg = await callback.message.answer(f"⬇️ {html.escape(track.title)}...")
+
+    try:
+        yt_url = track.url or f"https://www.youtube.com/watch?v={track.id}"
+        user_dir = file_manager.create_user_temp_dir(telegram_id)
+        output_tpl = str(user_dir / "%(id)s.%(ext)s")
+
+        cmd = [
+            "yt-dlp", "--no-warnings", "--no-playlist",
+            "-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
+            "--merge-output-format", "mp4",
+            "--output", output_tpl, "--no-simulate",
+            yt_url,
+        ]
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=120)
+
+        # Find video
+        video_path = None
+        for f in user_dir.iterdir():
+            if f.suffix in (".mp4", ".mkv", ".webm"):
+                video_path = f
+                break
+
+        if not video_path or not video_path.exists():
+            await status_msg.edit_text("❌")
+            return
+
+        if video_path.stat().st_size > 50 * 1024 * 1024:
+            await status_msg.edit_text(t("video_too_large", lang, max_mb=50))
+            return
+
+        sender = TelegramSender(callback.bot)
+        sent = await sender.send_video(
+            chat_id=telegram_id, video_path=video_path,
+            duration=track.duration_seconds,
+        )
+
+        if sent:
+            await status_msg.delete()
+        else:
+            await status_msg.edit_text("❌")
+
+    except Exception as e:
+        logger.error(f"Video dl error: {e}", exc_info=True)
+        try:
+            await status_msg.edit_text("❌")
+        except Exception:
+            pass
+    finally:
+        await file_manager.cleanup_user_files(telegram_id)
+
+
+@router.callback_query(F.data == "retry")
+async def on_retry(callback: CallbackQuery) -> None:
+    if not callback.from_user:
+        return
+    lang = await UserRepository.get_language(callback.from_user.id) or "uz"
+    await callback.message.edit_text(t("send_instagram_link", lang))
+    await callback.answer()

@@ -1,0 +1,12 @@
+aiogram>=3.14.0
+aiosqlite>=0.20.0
+SQLAlchemy[asyncio]>=2.0.36
+greenlet>=3.0.0
+alembic>=1.14.0
+redis>=5.2.0
+python-dotenv>=1.0.1
+aiofiles>=24.1.0
+yt-dlp>=2024.12.13
+instaloader>=4.13.1
+static-ffmpeg>=3.0
+shazamio>=0.7.0
