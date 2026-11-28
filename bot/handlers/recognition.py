@@ -31,49 +31,10 @@ def format_recognition_card(
     lang: str,
     youtube_url: Optional[str] = None,
 ) -> str:
-    """Format the music recognition result card with real API fields according to TZ."""
-    if lang == "ru":
-        header = "🎵 <b>МУЗЫКА НАЙДЕНА</b>"
-        lbl_artist = "🎤 Исполнитель"
-        lbl_title = "🎶 Песня"
-        lbl_album = "💿 Альбом"
-        lbl_date = "📅 Дата выхода"
-        lbl_listen = "🔗 Слушать"
-    else:
-        header = "🎵 <b>MUSIQA TOPILDI</b>"
-        lbl_artist = "🎤 Ijrochi"
-        lbl_title = "🎶 Qo‘shiq"
-        lbl_album = "💿 Albom"
-        lbl_date = "📅 Chiqarilgan sana"
-        lbl_listen = "🔗 Tinglash"
-
-    lines = [
-        header,
-        "",
-        f"{lbl_artist}: <b>{html.escape(rec.artist or 'Unknown')}</b>",
-        f"{lbl_title}: <b>{html.escape(rec.title or 'Unknown')}</b>",
-    ]
-    if rec.album:
-        lines.append(f"{lbl_album}: {html.escape(rec.album)}")
-    if rec.release_date:
-        lines.append(f"{lbl_date}: {html.escape(rec.release_date)}")
-
-    links = []
-    if rec.spotify_url:
-        links.append(f'<a href="{html.escape(rec.spotify_url)}">Spotify</a>')
-    yt = rec.youtube_url or youtube_url
-    if yt:
-        links.append(f'<a href="{html.escape(yt)}">YouTube</a>')
-    if rec.apple_music_url:
-        links.append(f'<a href="{html.escape(rec.apple_music_url)}">Apple Music</a>')
-    if rec.song_link and rec.song_link not in (rec.spotify_url, rec.apple_music_url, yt):
-        links.append(f'<a href="{html.escape(rec.song_link)}">SongLink</a>')
-
-    if links:
-        lines.append("")
-        lines.append(f"{lbl_listen}:\n• " + "\n• ".join(links))
-
-    return "\n".join(lines)
+    """Format a clean, minimal music recognition result."""
+    artist = html.escape(rec.artist or "Unknown")
+    title = html.escape(rec.title or "Unknown")
+    return f"🎵 <b>{artist} — {title}</b>"
 
 
 async def _run_fingerprinting_pipeline(
