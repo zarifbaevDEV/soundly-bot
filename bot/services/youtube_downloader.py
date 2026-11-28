@@ -46,8 +46,30 @@ class YouTubeAudioDownloader:
         Returns list of YouTubeTrack results.
         """
         # Fetch extra candidates on YouTube so filtering Shorts/channels still leaves max_results
-        fetch_count = max(max_results * 2 + 2, 12)
+        fetch_count = max(max_results * 3, 15)
+        # Search for music: if query is short and has no music keywords, add "song" as alternative search
+        is_generic_query = len(query.split()) <= 2 and not any(
+            w in query.lower() for w in ("music", "song", "audio", "remix", "trek", "qo'shiq", "official", "klip", "video")
+        )
+
         tracks = await self._search_source(f"ytsearch{fetch_count}:{query}", max_results)
+
+        # If generic search gave non-music or few tracks, try with music keywords
+        if is_generic_query:
+            music_tracks = await self._search_source(f"ytsearch{fetch_count}:{query} music song", max_results)
+            # Combine prioritizing tracks that look like real music (artist - title or music channels)
+            combined = []
+            seen = set()
+            for t in music_tracks + tracks:
+                if t.id not in seen:
+                    # Filter out obvious vehicle/tech reviews
+                    t_lower = t.title.lower()
+                    if any(bad in t_lower for bad in ("porsche", "review", "suv", "unboxing", "specs", "walkaround", "test drive", "crash test")):
+                        continue
+                    seen.add(t.id)
+                    combined.append(t)
+            if combined:
+                tracks = combined[:max_results]
 
         if not tracks and "audio" not in query.lower():
             logger.info(f"Trying broader YouTube search for '{query} audio'...")

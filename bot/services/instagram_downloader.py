@@ -69,6 +69,15 @@ class InstagramDownloader:
 
     async def _download_with_ytdlp(self, url: str, user_id: int) -> DownloadResult:
         """Download using yt-dlp."""
+        import os
+        import shutil
+        import json
+        import static_ffmpeg
+
+        static_ffmpeg.add_paths()
+        ffmpeg_bin = shutil.which("ffmpeg")
+        ffmpeg_dir = os.path.dirname(ffmpeg_bin) if ffmpeg_bin else None
+
         result = DownloadResult()
         user_dir = file_manager.create_user_temp_dir(user_id)
         output_template = str(user_dir / "%(id)s.%(ext)s")
@@ -78,18 +87,19 @@ class InstagramDownloader:
             "--no-warnings",
             "--no-playlist",
             "--merge-output-format", "mp4",
-            # Get best quality: best video+audio merged, or best single file
-            "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+            "-f", "bestvideo+bestaudio/best",
             "--output", output_template,
-            # Print JSON info
             "--print-json",
             "--no-simulate",
-            url,
         ]
+        if ffmpeg_dir:
+            cmd.extend(["--ffmpeg-location", ffmpeg_dir])
+        cmd.append(url)
 
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
+                env=os.environ.copy(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -107,33 +117,41 @@ class InstagramDownloader:
                 return result
 
             # Parse JSON output
-            import json
             stdout_text = stdout.decode("utf-8", errors="replace").strip()
-            # yt-dlp may output multiple JSON objects; take the last one
             json_lines = [line for line in stdout_text.split("\n") if line.strip().startswith("{")]
             if json_lines:
                 info = json.loads(json_lines[-1])
             else:
-                result.error = "Could not parse yt-dlp output."
-                return result
+                info = {}
 
-            # Find the downloaded file
-            ext = info.get("ext", "mp4")
-            video_id = info.get("id", "video")
-            downloaded_file = user_dir / f"{video_id}.{ext}"
+            # Find video file in user_dir
+            downloaded_file = None
+            video_files = [f for f in user_dir.iterdir() if f.suffix in (".mp4", ".mkv", ".webm")]
+            audio_files = [f for f in user_dir.iterdir() if f.suffix in (".m4a", ".aac", ".opus", ".mp3")]
 
-            # If merged, check for .mp4
-            if not downloaded_file.exists():
-                downloaded_file = user_dir / f"{video_id}.mp4"
+            # If separated video + audio streams were downloaded without merge, merge them now
+            if video_files and audio_files and ffmpeg_bin:
+                merged_path = user_dir / "merged_video.mp4"
+                merge_cmd = [
+                    ffmpeg_bin, "-y",
+                    "-i", str(video_files[0]),
+                    "-i", str(audio_files[0]),
+                    "-c:v", "copy", "-c:a", "aac",
+                    str(merged_path),
+                ]
+                mproc = await asyncio.create_subprocess_exec(
+                    *merge_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                )
+                await mproc.communicate()
+                if merged_path.exists() and merged_path.stat().st_size > 0:
+                    downloaded_file = merged_path
 
-            # Search for any video file in user_dir
-            if not downloaded_file.exists():
-                for f in user_dir.iterdir():
-                    if f.suffix in (".mp4", ".mkv", ".webm") and f.stem == video_id:
-                        downloaded_file = f
-                        break
+            if not downloaded_file and video_files:
+                # Pick the largest video file
+                video_files.sort(key=lambda f: f.stat().st_size, reverse=True)
+                downloaded_file = video_files[0]
 
-            if not downloaded_file.exists():
+            if not downloaded_file or not downloaded_file.exists():
                 result.error = "Downloaded file not found."
                 return result
 
@@ -146,9 +164,11 @@ class InstagramDownloader:
                 return result
 
             # Look for thumbnail
-            thumb_path = user_dir / f"{video_id}.jpg"
-            if not thumb_path.exists():
-                thumb_path = None
+            thumb_path = None
+            for f in user_dir.iterdir():
+                if f.suffix in (".jpg", ".jpeg", ".webp"):
+                    thumb_path = f
+                    break
 
             result.success = True
             result.file_path = downloaded_file
@@ -162,7 +182,7 @@ class InstagramDownloader:
             result.filesize = file_size
 
             logger.info(
-                f"Downloaded video: {video_id}, "
+                f"Downloaded video: {downloaded_file.name}, "
                 f"size={file_size}, "
                 f"resolution={result.width}x{result.height}"
             )
