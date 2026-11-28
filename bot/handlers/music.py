@@ -225,7 +225,9 @@ async def on_download_audio(callback: CallbackQuery) -> None:
 
     try:
         track_url = track.url or f"https://www.youtube.com/watch?v={track.id}"
-        result = await youtube_downloader.download_audio(track_url, telegram_id)
+        result = await youtube_downloader.download_audio(
+            track_url, telegram_id, fallback_query=track.title,
+        )
 
         if not result.success:
             await status_msg.edit_text("❌")

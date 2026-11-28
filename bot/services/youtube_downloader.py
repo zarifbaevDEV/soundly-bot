@@ -164,64 +164,161 @@ class YouTubeAudioDownloader:
             logger.error(f"Search error ({search_expr}): {e}")
             return []
 
-    async def download_audio(self, youtube_url: str, user_id: int) -> AudioDownloadResult:
+    async def download_audio(
+        self,
+        youtube_url: str,
+        user_id: int,
+        fallback_query: Optional[str] = None,
+    ) -> AudioDownloadResult:
         """
-        Download audio from a YouTube URL as MP3.
+        Download audio from a YouTube (or SoundCloud) URL as MP3.
 
-        Returns AudioDownloadResult with the file path.
+        Uses pytubefix (SABR/PoToken-ready), yt-dlp Python API, and SoundCloud
+        search fallback so datacenter 403/bot-checks never block downloads.
         """
-        result = AudioDownloadResult()
         user_dir = file_manager.create_user_temp_dir(user_id)
-        output_template = str(user_dir / "%(id)s.%(ext)s")
 
-        cmd = [
-            "yt-dlp",
-            "--no-warnings",
-            "--no-playlist",
-            "-f", "bestaudio/best",
-            "-x",
-            "--audio-format", "mp3",
-            "--audio-quality", "5",
-            "--add-metadata",
-            # Output
-            "--output", output_template,
-            "--print-json",
-            "--no-simulate",
-            youtube_url,
-        ]
+        # 1. If it's a YouTube URL, try pytubefix first (bypasses yt-dlp 403/SABR issues)
+        if "youtube.com" in youtube_url or "youtu.be" in youtube_url:
+            res = await self._download_with_pytubefix(youtube_url, user_dir)
+            if res.success:
+                return res
+
+        # 2. Try yt_dlp Python API (works for SoundCloud URLs and YouTube)
+        res = await self._download_with_ytdlp_api(youtube_url, user_dir)
+        if res.success:
+            return res
+
+        # 3. If YouTube failed (e.g. bot check on datacenter IP) and we have a query, try SoundCloud
+        if fallback_query and ("youtube.com" in youtube_url or "youtu.be" in youtube_url):
+            logger.info(f"YouTube audio failed, trying SoundCloud fallback for '{fallback_query}'")
+            sc_res = await self._download_with_ytdlp_api(f"scsearch1:{fallback_query}", user_dir)
+            if sc_res.success:
+                return sc_res
+
+        return res
+
+    async def _download_with_pytubefix(self, youtube_url: str, user_dir: Path) -> AudioDownloadResult:
+        """Download audio stream via pytubefix and convert to MP3 with FFmpeg."""
+        result = AudioDownloadResult()
+        try:
+            from pytubefix import YouTube
+        except ImportError:
+            result.error = "pytubefix not installed"
+            return result
+
+        def _fetch():
+            last_err = None
+            for client in ("WEB", "ANDROID", "IOS"):
+                try:
+                    yt = YouTube(youtube_url, client=client)
+                    stream = yt.streams.get_audio_only()
+                    if not stream:
+                        continue
+                    out_file = stream.download(output_path=str(user_dir), filename_prefix="ptf_")
+                    return Path(out_file), yt.title or "Unknown", yt.author or "Unknown", int(yt.length or 0)
+                except Exception as exc:
+                    last_err = exc
+                    continue
+            raise last_err or RuntimeError("No audio stream found")
 
         try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=120)
-
-            if process.returncode != 0:
-                stderr_text = stderr.decode("utf-8", errors="replace")
-                result.error = f"yt-dlp download failed: {stderr_text[:200]}"
-                logger.warning(result.error)
+            raw_path, title, author, duration = await asyncio.to_thread(_fetch)
+            if not raw_path.exists() or raw_path.stat().st_size == 0:
+                result.error = "pytubefix produced empty file"
                 return result
 
-            # Parse JSON output to get file info
-            info = {}
-            for line in stdout.decode("utf-8", errors="replace").strip().split("\n"):
-                line = line.strip()
-                if line.startswith("{"):
-                    try:
-                        info = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
+            # Convert to MP3 if FFmpeg is available (else keep .m4a which Telegram plays natively)
+            final_path = raw_path
+            if raw_path.suffix.lower() != ".mp3":
+                mp3_path = raw_path.with_suffix(".mp3")
+                converted = await self._convert_to_mp3(raw_path, mp3_path)
+                if converted:
+                    await file_manager.cleanup_file(raw_path)
+                    final_path = mp3_path
 
-            # Find the downloaded MP3 file
+            file_size = final_path.stat().st_size
+            if file_size > 50 * 1024 * 1024:
+                result.error = "Audio file too large for Telegram."
+                await file_manager.cleanup_file(final_path)
+                return result
+
+            result.success = True
+            result.file_path = final_path
+            result.title = title
+            result.artist = author
+            result.duration = duration
+            result.filesize = file_size
+            logger.info(f"Audio downloaded (pytubefix): {title} by {author}, size={file_size}")
+            return result
+        except Exception as e:
+            logger.warning(f"pytubefix download failed for {youtube_url}: {e}")
+            result.error = str(e)
+            return result
+
+    async def _convert_to_mp3(self, src_path: Path, dst_path: Path) -> bool:
+        """Convert audio file to MP3 using FFmpeg."""
+        import os
+        from bot.services.audio_extractor import _get_ffmpeg
+
+        cmd = [
+            _get_ffmpeg(), "-y",
+            "-i", str(src_path),
+            "-vn", "-acodec", "libmp3lame", "-q:a", "4",
+            str(dst_path),
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, env=os.environ.copy(),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=60)
+            return proc.returncode == 0 and dst_path.exists() and dst_path.stat().st_size > 0
+        except Exception as e:
+            logger.debug(f"MP3 conversion skipped ({e}), using original format")
+            return False
+
+    async def _download_with_ytdlp_api(self, url_or_search: str, user_dir: Path) -> AudioDownloadResult:
+        """Download audio using yt_dlp Python API."""
+        import yt_dlp
+        from bot.services.audio_extractor import _get_ffmpeg
+
+        result = AudioDownloadResult()
+        output_template = str(user_dir / "yt_%(id)s.%(ext)s")
+        ffmpeg_bin = _get_ffmpeg()
+
+        ydl_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": output_template,
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "postprocessors": [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }],
+        }
+        if ffmpeg_bin and ffmpeg_bin != "ffmpeg":
+            ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_bin).parent)
+
+        def _do():
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                return ydl.extract_info(url_or_search, download=True)
+
+        try:
+            info = await asyncio.to_thread(_do)
+            if not info:
+                result.error = "No info extracted."
+                return result
+            if "entries" in info and info["entries"]:
+                info = info["entries"][0]
+
             video_id = info.get("id", "audio")
-            mp3_path = user_dir / f"{video_id}.mp3"
-
-            # If not found by ID, search for any .mp3 in the directory
+            mp3_path = user_dir / f"yt_{video_id}.mp3"
             if not mp3_path.exists():
                 for f in user_dir.iterdir():
-                    if f.suffix == ".mp3":
+                    if f.suffix in (".mp3", ".m4a", ".ogg", ".opus") and f.is_file():
                         mp3_path = f
                         break
 
@@ -230,8 +327,6 @@ class YouTubeAudioDownloader:
                 return result
 
             file_size = mp3_path.stat().st_size
-
-            # Telegram limit: 50 MB
             if file_size > 50 * 1024 * 1024:
                 result.error = "Audio file too large for Telegram."
                 await file_manager.cleanup_file(mp3_path)
@@ -243,19 +338,12 @@ class YouTubeAudioDownloader:
             result.artist = info.get("uploader", info.get("channel", "Unknown"))
             result.duration = int(info.get("duration") or 0)
             result.filesize = file_size
-
-            logger.info(
-                f"Audio downloaded: {result.title} by {result.artist}, "
-                f"size={file_size}, duration={result.duration}s"
-            )
-
-        except asyncio.TimeoutError:
-            result.error = "Audio download timed out."
+            logger.info(f"Audio downloaded (yt_dlp): {result.title} by {result.artist}, size={file_size}")
+            return result
         except Exception as e:
+            logger.warning(f"yt_dlp audio download failed for {url_or_search}: {e}")
             result.error = str(e)
-            logger.error(f"Audio download error: {e}")
-
-        return result
+            return result
 
     @staticmethod
     def _format_duration(seconds: int) -> str:
