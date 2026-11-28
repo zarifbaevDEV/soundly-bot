@@ -26,23 +26,23 @@ SUPPORTED_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".oga", ".opus", ".aac",
 SUPPORTED_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
 
 
-def _format_recognition_card(
+def format_recognition_card(
     rec: RecognitionResult,
     lang: str,
     youtube_url: Optional[str] = None,
 ) -> str:
-    """Format the music recognition result card with real API fields."""
+    """Format the music recognition result card with real API fields according to TZ."""
     if lang == "ru":
         header = "🎵 <b>МУЗЫКА НАЙДЕНА</b>"
         lbl_artist = "🎤 Исполнитель"
-        lbl_title = "🎶 Трек"
+        lbl_title = "🎶 Песня"
         lbl_album = "💿 Альбом"
         lbl_date = "📅 Дата выхода"
         lbl_listen = "🔗 Слушать"
     else:
         header = "🎵 <b>MUSIQA TOPILDI</b>"
         lbl_artist = "🎤 Ijrochi"
-        lbl_title = "🎶 Qo'shiq"
+        lbl_title = "🎶 Qo‘shiq"
         lbl_album = "💿 Albom"
         lbl_date = "📅 Chiqarilgan sana"
         lbl_listen = "🔗 Tinglash"
@@ -67,11 +67,11 @@ def _format_recognition_card(
     if rec.apple_music_url:
         links.append(f'<a href="{html.escape(rec.apple_music_url)}">Apple Music</a>')
     if rec.song_link and rec.song_link not in (rec.spotify_url, rec.apple_music_url, yt):
-        links.append(f'<a href="{html.escape(rec.song_link)}">Song Link</a>')
+        links.append(f'<a href="{html.escape(rec.song_link)}">SongLink</a>')
 
     if links:
         lines.append("")
-        lines.append(f"{lbl_listen}: " + " · ".join(links))
+        lines.append(f"{lbl_listen}:\n• " + "\n• ".join(links))
 
     return "\n".join(lines)
 
@@ -142,7 +142,7 @@ async def _run_fingerprinting_pipeline(
     # Also find downloadable tracks on YouTube so user can download MP3
     sr = await music_search.search_by_recognition(rec.artist, rec.title)
     yt_url = sr.tracks[0].url if (sr.success and sr.tracks) else None
-    card_text = _format_recognition_card(rec, lang, youtube_url=yt_url)
+    card_text = format_recognition_card(rec, lang, youtube_url=yt_url)
 
     if sr.success and sr.tracks:
         session_id = _create_session(sr.tracks)

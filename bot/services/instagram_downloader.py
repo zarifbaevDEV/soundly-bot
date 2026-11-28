@@ -40,32 +40,54 @@ class InstagramDownloader:
         """
         Download an Instagram video.
 
-        Uses yt-dlp as the primary method.
-        Falls back to RapidAPI if yt-dlp fails.
+        Resolves /share/ links to actual /reel/ or /p/ URLs first,
+        then uses yt-dlp with FFmpeg integration.
         """
         result = DownloadResult()
 
-        # Try yt-dlp first (most reliable for public content)
+        # Resolve redirects (e.g., /share/... -> /reel/SHORTCODE/)
+        resolved_url = await self._resolve_url(url)
+
+        # Try yt-dlp
         try:
-            result = await self._download_with_ytdlp(url, user_id)
+            result = await self._download_with_ytdlp(resolved_url, user_id)
             if result.success:
                 return result
         except Exception as e:
-            logger.warning(f"yt-dlp download failed for {url}: {e}")
+            logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
 
         # Fallback: Try RapidAPI
         if self._rapidapi_key:
             try:
-                result = await self._download_with_rapidapi(url, user_id)
+                result = await self._download_with_rapidapi(resolved_url, user_id)
                 if result.success:
                     return result
             except Exception as e:
-                logger.warning(f"RapidAPI download failed for {url}: {e}")
+                logger.warning(f"RapidAPI download failed for {resolved_url}: {e}")
 
         if not result.error:
             result.error = "All download methods failed."
 
         return result
+
+    async def _resolve_url(self, url: str) -> str:
+        """Resolve short/share Instagram URLs to full target URLs."""
+        if "/share/" not in url and "/s/" not in url:
+            return url
+        try:
+            import aiohttp
+            headers = {
+                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15",
+            }
+            async with aiohttp.ClientSession(headers=headers) as s:
+                async with s.get(url, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    resolved = str(resp.url)
+                    if "instagram.com" in resolved and "/share/" not in resolved:
+                        logger.info(f"Resolved Instagram share URL {url} -> {resolved}")
+                        return resolved
+        except Exception as e:
+            logger.debug(f"URL resolve failed for {url}: {e}")
+        return url
 
     async def _download_with_ytdlp(self, url: str, user_id: int) -> DownloadResult:
         """Download using yt-dlp."""

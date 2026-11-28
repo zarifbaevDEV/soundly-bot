@@ -105,7 +105,7 @@ async def on_find_music(callback: CallbackQuery) -> None:
         user_id=user.id, instagram_url=url, request_type=RequestType.MUSIC,
     )
 
-    await callback.message.edit_text(t("recognizing_music", lang))
+    await callback.message.edit_text(t("analyzing_music", lang))
 
     try:
         await RequestRepository.update_status(request.id, ProcessingStatus.PROCESSING)
@@ -117,6 +117,8 @@ async def on_find_music(callback: CallbackQuery) -> None:
             await callback.message.edit_text(t(err, lang))
             await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message=dl.error)
             return
+
+        await callback.message.edit_text(t("fingerprinting_music", lang))
 
         # Extract audio & recognize (try 25% offset first, then 55% if needed)
         user_dir = file_manager.create_user_temp_dir(telegram_id)
@@ -148,7 +150,7 @@ async def on_find_music(callback: CallbackQuery) -> None:
             recognition.title = dl.track or ""
 
         if not recognition.success:
-            await callback.message.edit_text(t("music_not_found", lang), reply_markup=get_no_music_keyboard(lang))
+            await callback.message.edit_text(t("recognition_not_found", lang), reply_markup=get_no_music_keyboard(lang))
             await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message=recognition.error)
             return
 
@@ -157,27 +159,31 @@ async def on_find_music(callback: CallbackQuery) -> None:
             track_name=recognition.title, album=recognition.album, instagram_url=url,
         )
 
-        # Search YouTube
-        await callback.message.edit_text(t("searching_versions", lang))
+        # Search YouTube for downloadable track
         sr = await music_search.search_by_recognition(recognition.artist, recognition.title)
+        yt_url = sr.tracks[0].url if (sr.success and sr.tracks) else None
 
-        if not sr.success or not sr.tracks:
+        from bot.handlers.recognition import format_recognition_card
+        card_text = format_recognition_card(recognition, lang, youtube_url=yt_url)
+
+        if sr.success and sr.tracks:
+            session_id = _create_session(sr.tracks)
+            card_text += "\n"
+            for i, tr in enumerate(sr.tracks, 1):
+                card_text += f"\n<b>{i}. {html.escape(tr.title)}</b>  {tr.duration_formatted}"
+
             await callback.message.edit_text(
-                t("music_found", lang, artist=recognition.artist, title=recognition.title),
+                card_text,
+                reply_markup=get_track_list_keyboard(sr.tracks, lang, session_id),
+                parse_mode="HTML",
+                disable_web_page_preview=True,
             )
-            await RequestRepository.update_status(request.id, ProcessingStatus.COMPLETED)
-            return
-
-        session_id = _create_session(sr.tracks)
-        text = f"🎵 {html.escape(recognition.artist)} — {html.escape(recognition.title)}\n"
-        for i, tr in enumerate(sr.tracks, 1):
-            text += f"\n<b>{i}. {html.escape(tr.title)}</b>  {tr.duration_formatted}"
-
-        await callback.message.edit_text(
-            text,
-            reply_markup=get_track_list_keyboard(sr.tracks, lang, session_id),
-            parse_mode="HTML",
-        )
+        else:
+            await callback.message.edit_text(
+                card_text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
         await RequestRepository.update_status(request.id, ProcessingStatus.COMPLETED)
 
     except Exception as e:

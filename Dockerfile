@@ -18,3 +18,4 @@ COPY . .
 RUN mkdir -p /app/bot/temp
 
 CMD ["python", "-m", "bot.main"]
+
