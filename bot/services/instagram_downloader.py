@@ -49,6 +49,7 @@ class InstagramDownloader:
 
     def __init__(self):
         self._rapidapi_key = config.instagram.rapidapi_key
+        self._proxy_url = config.instagram.proxy_url
 
     async def download_video(self, url: str, user_id: int) -> DownloadResult:
         """
@@ -68,7 +69,7 @@ class InstagramDownloader:
             result.error = "link_unavailable"
             return result
 
-        # If still /share/ or /s/, try yt-dlp directly first before giving up
+        # If still /share/ or /s/, try yt-dlp and RapidAPI directly before giving up
         if "/share/" in resolved_url or "/s/" in resolved_url:
             try:
                 result = await self._download_with_ytdlp(resolved_url, user_id)
@@ -76,6 +77,13 @@ class InstagramDownloader:
                     return result
             except Exception as e:
                 logger.warning(f"yt-dlp direct download for share url failed: {e}")
+            if self._rapidapi_key:
+                try:
+                    result = await self._download_with_rapidapi(resolved_url, user_id)
+                    if result.success:
+                        return result
+                except Exception as e:
+                    logger.warning(f"RapidAPI direct download for share url failed: {e}")
             result.error = "link_unavailable"
             return result
 
@@ -246,6 +254,8 @@ class InstagramDownloader:
             "no_warnings": True,
             "max_filesize": config.file_limit.max_video_size_bytes,
         }
+        if self._proxy_url:
+            ydl_opts["proxy"] = self._proxy_url
 
         def _do_download():
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -449,7 +459,7 @@ class InstagramDownloader:
         return True
 
     async def _download_with_rapidapi(self, url: str, user_id: int) -> DownloadResult:
-        """Fallback: download using RapidAPI Instagram downloader."""
+        """Fallback: download videos, photos, or carousels using RapidAPI Instagram downloader."""
         import aiohttp
 
         result = DownloadResult()
@@ -473,28 +483,78 @@ class InstagramDownloader:
 
                     data = await resp.json()
 
-                video_url = None
-                if isinstance(data, list) and data:
-                    video_url = data[0].get("url")
+                media_items: list[tuple[str, bool]] = []  # (url, is_video)
+                if isinstance(data, list):
+                    for item in data:
+                        if isinstance(item, dict) and item.get("url"):
+                            t_str = str(item.get("type", "")).lower()
+                            is_vid = "video" in t_str or ".mp4" in item["url"].lower()
+                            media_items.append((item["url"], is_vid))
                 elif isinstance(data, dict):
-                    video_url = data.get("url") or data.get("video_url")
+                    raw_media = data.get("media")
+                    if isinstance(raw_media, list):
+                        for m_url in raw_media:
+                            if isinstance(m_url, str):
+                                media_items.append((m_url, ".mp4" in m_url.lower()))
+                            elif isinstance(m_url, dict) and m_url.get("url"):
+                                media_items.append((m_url["url"], "video" in str(m_url.get("type", "")).lower() or ".mp4" in m_url["url"].lower()))
+                    elif isinstance(raw_media, str):
+                        t_str = str(data.get("Type", "") or data.get("type", "")).lower()
+                        is_vid = "video" in t_str or ".mp4" in raw_media.lower()
+                        media_items.append((raw_media, is_vid))
+                    else:
+                        single_url = data.get("url") or data.get("video_url") or data.get("image_url")
+                        if single_url:
+                            is_vid = ".mp4" in single_url.lower() or bool(data.get("video_url"))
+                            media_items.append((single_url, is_vid))
 
-                if not video_url:
-                    result.error = "No video URL in RapidAPI response."
+                if not media_items:
+                    result.error = "No media URL in RapidAPI response."
                     return result
 
-                output_path = user_dir / f"rapid_{hash(url) & 0xFFFFFFFF}.mp4"
-                async with aiohttp.ClientSession() as session:
+                # Single video
+                if len(media_items) == 1 and media_items[0][1]:
+                    output_path = user_dir / f"rapid_{hash(url) & 0xFFFFFFFF}.mp4"
                     async with session.get(
-                        video_url, timeout=aiohttp.ClientTimeout(total=120)
+                        media_items[0][0], timeout=aiohttp.ClientTimeout(total=120)
                     ) as video_resp:
                         if video_resp.status != 200:
                             result.error = "Failed to download video from URL."
                             return result
-
                         ok = await self._save_stream(video_resp, output_path, result)
-                        if not ok and not result.error:
+                        if ok:
+                            result.media_type = "video"
+                        elif not result.error:
                             result.error = "Empty file downloaded."
+                        return result
+
+                # Single photo or Carousel album (photos/videos)
+                downloaded_paths: list[Path] = []
+                for idx, (m_url, is_vid) in enumerate(media_items[:10]):
+                    ext = "mp4" if is_vid else "jpg"
+                    out_path = user_dir / f"rapid_{idx + 1}.{ext}"
+                    async with session.get(m_url, timeout=aiohttp.ClientTimeout(total=40)) as m_resp:
+                        if m_resp.status == 200:
+                            content = await m_resp.read()
+                            if len(content) > 1024:
+                                out_path.write_bytes(content)
+                                downloaded_paths.append(out_path)
+
+                if not downloaded_paths:
+                    result.error = "Failed to download media from RapidAPI."
+                    return result
+
+                result.success = True
+                if len(downloaded_paths) == 1:
+                    result.media_type = "video" if media_items[0][1] else "photo"
+                    result.file_path = downloaded_paths[0]
+                    result.filesize = downloaded_paths[0].stat().st_size
+                else:
+                    result.media_type = "album"
+                    result.media_files = downloaded_paths
+                    result.file_path = downloaded_paths[0]
+                    result.filesize = sum(p.stat().st_size for p in downloaded_paths)
+                return result
 
         except asyncio.TimeoutError:
             result.error = "RapidAPI download timed out."
@@ -521,7 +581,10 @@ class InstagramDownloader:
             from yt_dlp.extractor.instagram import InstagramIE
 
             def _fetch_ytdlp_photos():
-                ydl = yt_dlp.YoutubeDL({"quiet": True})
+                opts = {"quiet": True}
+                if self._proxy_url:
+                    opts["proxy"] = self._proxy_url
+                ydl = yt_dlp.YoutubeDL(opts)
                 ie = InstagramIE(ydl)
                 return ie._real_extract(url)
 

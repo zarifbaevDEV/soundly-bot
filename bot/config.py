@@ -44,6 +44,7 @@ class AudDConfig:
 @dataclass
 class InstagramConfig:
     rapidapi_key: str = field(default_factory=lambda: os.getenv("RAPIDAPI_KEY", ""))
+    proxy_url: str = field(default_factory=lambda: os.getenv("INSTAGRAM_PROXY", ""))
 
 
 @dataclass
