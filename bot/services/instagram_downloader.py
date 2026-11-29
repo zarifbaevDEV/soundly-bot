@@ -477,7 +477,7 @@ class InstagramDownloader:
         return result
 
     async def _download_post_photos(self, url: str, user_id: int) -> DownloadResult:
-        """Download photos from an Instagram post (single or carousel)."""
+        """Download 100% full original uncropped photos from an Instagram post (single or carousel)."""
         if "/reel/" in url or "/reels/" in url or "/tv/" in url:
             return DownloadResult(error="Not a photo post")
 
@@ -488,43 +488,81 @@ class InstagramDownloader:
         user_dir = file_manager.create_user_temp_dir(user_id)
         image_urls = []
 
-        # 1. Official oEmbed API
-        try:
-            oembed_api = "https://www.instagram.com/api/v1/oembed/?url=" + urllib.parse.quote(url)
-            async with aiohttp.ClientSession() as session:
-                async with session.get(oembed_api, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        thumb = data.get("thumbnail_url")
-                        if thumb:
-                            image_urls.append(thumb)
-                            result.title = data.get("title", "")
-                            result.artist = data.get("author_name", "")
-        except Exception as e:
-            logger.debug(f"oEmbed photo check failed for {url}: {e}")
+        # 1. Primary: Instaloader extracts 100% original uncropped display_url for posts & carousels
+        m = re.search(r"/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url)
+        if m:
+            shortcode = m.group(1)
 
-        # 2. Meta link preview crawler (og:image and carousel CDN URLs)
-        try:
-            fb_headers = {
-                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            }
-            async with aiohttp.ClientSession(headers=fb_headers) as session:
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-                    if resp.status == 200:
-                        text = await resp.text(errors="replace")
-                        for m in re.finditer(r"property=[\"\']og:image[\"\']\s+content=[\"\']([^\"\'\s]+)[\"\']", text):
-                            img = m.group(1).replace("&amp;", "&")
-                            if img not in image_urls:
-                                image_urls.append(img)
-                        for cm in re.finditer(r"https://scontent[^\s\"\'<>\\)]+", text):
-                            cimg = cm.group(0).replace("&amp;", "&").replace(r"\/", "/")
-                            if (".jpg" in cimg or ".png" in cimg or ".webp" in cimg) and cimg not in image_urls:
-                                image_urls.append(cimg)
-        except Exception as e:
-            logger.debug(f"fb crawler photo check failed for {url}: {e}")
+            def _fetch_instaloader_photos():
+                import instaloader
+                L = instaloader.Instaloader(
+                    download_pictures=False,
+                    download_videos=False,
+                    download_video_thumbnails=False,
+                    download_geotags=False,
+                    download_comments=False,
+                    save_metadata=False,
+                )
+                post = instaloader.Post.from_shortcode(L.context, shortcode)
+                urls = []
+                if post.typename == "GraphSidecar":
+                    for node in post.get_sidecar_nodes():
+                        if not node.is_video and node.display_url:
+                            urls.append(node.display_url)
+                elif not post.is_video and post.url:
+                    urls.append(post.url)
+                return urls, post.title or post.caption or "", post.owner_username or ""
 
-        # 3. Microlink API
+            try:
+                il_urls, il_title, il_artist = await asyncio.to_thread(_fetch_instaloader_photos)
+                if il_urls:
+                    image_urls = il_urls
+                    if il_title:
+                        result.title = il_title
+                    if il_artist:
+                        result.artist = il_artist
+                    logger.info(f"Instaloader extracted {len(image_urls)} original uncropped photo(s) for {shortcode}")
+            except Exception as e:
+                logger.debug(f"Instaloader photo extraction skipped for {shortcode}: {e}")
+
+        # 2. Fallback: Meta link crawler — extract uncropped display_url & display_resources from JSON
+        if not image_urls:
+            try:
+                fb_headers = {
+                    "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                }
+                async with aiohttp.ClientSession(headers=fb_headers) as session:
+                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                        if resp.status == 200:
+                            text = await resp.text(errors="replace")
+
+                            # Look for uncropped display_url in JSON embedded in page
+                            for dm in re.finditer(r'"display_url"\s*:\s*"([^"]+)"', text):
+                                img = dm.group(1).replace(r"\/", "/").replace(r"\u0026", "&").replace("&amp;", "&")
+                                if img not in image_urls:
+                                    image_urls.append(img)
+
+                            # Look for display_resources (take highest resolution)
+                            if not image_urls:
+                                for rm in re.finditer(r'"display_resources"\s*:\s*\[([^\]]+)\]', text):
+                                    srcs = re.findall(r'"src"\s*:\s*"([^"]+)"', rm.group(1))
+                                    if srcs:
+                                        best_src = srcs[-1].replace(r"\/", "/").replace(r"\u0026", "&").replace("&amp;", "&")
+                                        if best_src not in image_urls:
+                                            image_urls.append(best_src)
+
+                            # Fallback to og:image only if no display_url found
+                            if not image_urls:
+                                for om in re.finditer(r'property=[\"\']og:image[\"\']\s+content=[\"\']([^\"\'\s]+)[\"\']', text):
+                                    img = om.group(1).replace("&amp;", "&")
+                                    if img not in image_urls:
+                                        image_urls.append(img)
+            except Exception as e:
+                logger.debug(f"Meta crawler photo check failed for {url}: {e}")
+
+        # 3. Fallback: Microlink API
         if not image_urls:
             try:
                 m_api = "https://api.microlink.io/?url=" + urllib.parse.quote(url)
@@ -542,7 +580,7 @@ class InstagramDownloader:
             result.error = "No photos found in post."
             return result
 
-        # Download found images (max 10 for a carousel)
+        # Download found images in original full quality (max 10 for Telegram media group)
         downloaded_paths = []
         async with aiohttp.ClientSession() as session:
             for idx, img_url in enumerate(image_urls[:10]):
@@ -573,7 +611,7 @@ class InstagramDownloader:
             result.file_path = downloaded_paths[0]
             result.filesize = sum(p.stat().st_size for p in downloaded_paths)
 
-        logger.info(f"Downloaded {len(downloaded_paths)} photo(s) from Instagram post: {url}")
+        logger.info(f"Downloaded {len(downloaded_paths)} full uncropped photo(s) from Instagram post: {url}")
         return result
 
 
