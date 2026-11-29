@@ -158,17 +158,13 @@ class AudioExtractor:
         output_dir: Path,
         offset_ratio: float = 0.25,
     ) -> Optional[Path]:
-        """Extract an audio segment optimized for music recognition."""
-        duration = await self._get_duration(video_path)
-
-        segment_duration = min(20, max(10, int(duration)))
-        if duration > 15:
-            start_time = max(0.0, min(duration * offset_ratio, duration - segment_duration))
-        else:
-            start_time = 0.0
-
+        """Extract a 12-second audio segment optimized for ultra-fast music recognition."""
         tag = int(offset_ratio * 100)
         output_path = output_dir / f"{video_path.stem}_audio_{tag}.wav"
+
+        # Start 3s in to avoid intro silence, extract 12s (optimal for ACRCloud/AudD)
+        start_time = 3.0 if offset_ratio <= 0.3 else 10.0
+        segment_duration = 12
 
         success = await self.extract_audio(
             video_path=video_path,

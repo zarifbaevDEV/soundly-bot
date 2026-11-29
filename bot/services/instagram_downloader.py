@@ -66,15 +66,7 @@ class InstagramDownloader:
             result.error = "Could not resolve share link."
             return result
 
-        # 1. Try yt-dlp (fastest when IP is not 429'd, also extracts music metadata)
-        try:
-            result = await self._download_with_ytdlp(resolved_url, user_id)
-            if result.success:
-                return result
-        except Exception as e:
-            logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
-
-        # 2. Fallback: Try proxy mirrors (kkinstagram / eeinstagram) — bypasses Railway 429
+        # 1. Try proxy mirrors (kkinstagram / eeinstagram) first — ultra fast (1-2s) & bypasses Railway 429
         try:
             proxy_result = await self._download_with_proxy(resolved_url, user_id)
             if proxy_result.success:
@@ -82,7 +74,15 @@ class InstagramDownloader:
             if proxy_result.error == "file_too_large":
                 return proxy_result
         except Exception as e:
-            logger.warning(f"Proxy download failed for {resolved_url}: {e}")
+            logger.debug(f"Proxy download skipped for {resolved_url}: {e}")
+
+        # 2. Try yt-dlp
+        try:
+            result = await self._download_with_ytdlp(resolved_url, user_id)
+            if result.success:
+                return result
+        except Exception as e:
+            logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
 
         # 3. Fallback: Try RapidAPI if configured
         if self._rapidapi_key:
@@ -106,35 +106,13 @@ class InstagramDownloader:
 
         import aiohttp
 
-        # 1. Meta link-preview crawler (og:url)
-        try:
-            fb_headers = {
-                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            }
-            async with aiohttp.ClientSession(headers=fb_headers) as s:
-                async with s.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                    if resp.status == 200:
-                        text = await resp.text(errors="replace")
-                        og_match = re.search(
-                            r"property=[\"']og:url[\"']\s+content=[\"']([^\"']+)[\"']",
-                            text,
-                        )
-                        if og_match:
-                            canonical = _extract_canonical_instagram_url(og_match.group(1))
-                            if canonical:
-                                logger.info(f"Resolved share link via og:url: {url} -> {canonical}")
-                                return canonical
-        except Exception as e:
-            logger.info(f"fb crawler resolve failed for {url}: {e}")
-
-        # 2. Mobile User-Agent Location header / login 'next' parameter
+        # 1. Fast Mobile User-Agent Location header / login 'next' parameter (302 found in ~0.5s)
         try:
             headers = {
                 "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15",
             }
             async with aiohttp.ClientSession(headers=headers) as s:
-                async with s.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                async with s.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=4)) as resp:
                     loc = resp.headers.get("Location")
                     if loc:
                         if "next=" in loc:
@@ -149,7 +127,29 @@ class InstagramDownloader:
                             logger.info(f"Resolved share link via Location: {url} -> {canonical}")
                             return canonical
         except Exception as e:
-            logger.info(f"Location resolve failed for {url}: {e}")
+            logger.debug(f"Location resolve failed for {url}: {e}")
+
+        # 2. Meta link-preview crawler (og:url)
+        try:
+            fb_headers = {
+                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            }
+            async with aiohttp.ClientSession(headers=fb_headers) as s:
+                async with s.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+                    if resp.status == 200:
+                        text = await resp.text(errors="replace")
+                        og_match = re.search(
+                            r"property=[\"']og:url[\"']\s+content=[\"']([^\"']+)[\"']",
+                            text,
+                        )
+                        if og_match:
+                            canonical = _extract_canonical_instagram_url(og_match.group(1))
+                            if canonical:
+                                logger.info(f"Resolved share link via og:url: {url} -> {canonical}")
+                                return canonical
+        except Exception as e:
+            logger.info(f"fb crawler resolve failed for {url}: {e}")
 
         # 3. Microlink cloud resolver (immune to Railway datacenter IP 429)
         try:

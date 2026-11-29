@@ -40,44 +40,17 @@ class YouTubeAudioDownloader:
     """Downloads audio from YouTube as MP3 using yt-dlp."""
 
     async def search_tracks(self, query: str, max_results: int = 5) -> List[YouTubeTrack]:
-        """
-        Search YouTube (with SoundCloud fallback) for tracks matching the query.
-
-        Returns list of YouTubeTrack results.
-        """
-        # Fetch extra candidates on YouTube so filtering Shorts/channels still leaves max_results
-        fetch_count = max(max_results * 3, 15)
-        # Search for music: if query is short and has no music keywords, add "song" as alternative search
-        is_generic_query = len(query.split()) <= 2 and not any(
-            w in query.lower() for w in ("music", "song", "audio", "remix", "trek", "qo'shiq", "official", "klip", "video")
-        )
-
+        """Fast YouTube search for tracks matching the query."""
+        fetch_count = max_results + 1
         tracks = await self._search_source(f"ytsearch{fetch_count}:{query}", max_results)
-
-        # If generic search gave non-music or few tracks, try with music keywords
-        if is_generic_query:
-            music_tracks = await self._search_source(f"ytsearch{fetch_count}:{query} music song", max_results)
-            # Combine prioritizing tracks that look like real music (artist - title or music channels)
-            combined = []
-            seen = set()
-            for t in music_tracks + tracks:
-                if t.id not in seen:
-                    # Filter out obvious vehicle/tech reviews
-                    t_lower = t.title.lower()
-                    if any(bad in t_lower for bad in ("porsche", "review", "suv", "unboxing", "specs", "walkaround", "test drive", "crash test")):
-                        continue
-                    seen.add(t.id)
-                    combined.append(t)
-            if combined:
-                tracks = combined[:max_results]
 
         if not tracks and "audio" not in query.lower():
             logger.info(f"Trying broader YouTube search for '{query} audio'...")
-            tracks = await self._search_source(f"ytsearch{max_results + 3}:{query} audio", max_results)
+            tracks = await self._search_source(f"ytsearch{max_results + 1}:{query} audio", max_results)
 
         if not tracks:
             logger.info(f"YouTube returned 0 tracks for '{query}', trying SoundCloud fallback...")
-            tracks = await self._search_source(f"scsearch{max_results + 3}:{query}", max_results)
+            tracks = await self._search_source(f"scsearch{max_results + 1}:{query}", max_results)
 
         logger.info(f"Music search '{query}': found {len(tracks)} tracks")
         return tracks
@@ -228,15 +201,7 @@ class YouTubeAudioDownloader:
                 result.error = "pytubefix produced empty file"
                 return result
 
-            # Convert to MP3 if FFmpeg is available (else keep .m4a which Telegram plays natively)
             final_path = raw_path
-            if raw_path.suffix.lower() != ".mp3":
-                mp3_path = raw_path.with_suffix(".mp3")
-                converted = await self._convert_to_mp3(raw_path, mp3_path)
-                if converted:
-                    await file_manager.cleanup_file(raw_path)
-                    final_path = mp3_path
-
             file_size = final_path.stat().st_size
             if file_size > 50 * 1024 * 1024:
                 result.error = "Audio file too large for Telegram."
