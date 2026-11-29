@@ -57,6 +57,8 @@ async def on_download_video(callback: CallbackQuery) -> None:
                 await callback.message.edit_text(
                     t("video_too_large", lang, max_mb=config.file_limit.max_video_size_mb)
                 )
+            elif result.error == "link_unavailable":
+                await callback.message.edit_text(t("link_unavailable", lang))
             else:
                 await callback.message.edit_text(t("video_error", lang))
             await RequestRepository.update_status(

@@ -61,11 +61,22 @@ class InstagramDownloader:
         result = DownloadResult()
 
         # Resolve redirects (e.g., /share/... -> /reel/SHORTCODE/)
-        resolved_url = await self._resolve_url(url)
+        resolved_url, is_unavailable = await self._resolve_url(url)
 
+        if is_unavailable:
+            logger.warning(f"Instagram share URL is expired or unavailable: {url}")
+            result.error = "link_unavailable"
+            return result
+
+        # If still /share/ or /s/, try yt-dlp directly first before giving up
         if "/share/" in resolved_url or "/s/" in resolved_url:
-            logger.warning(f"Could not resolve Instagram share URL: {url}")
-            result.error = "Could not resolve share link."
+            try:
+                result = await self._download_with_ytdlp(resolved_url, user_id)
+                if result.success:
+                    return result
+            except Exception as e:
+                logger.warning(f"yt-dlp direct download for share url failed: {e}")
+            result.error = "link_unavailable"
             return result
 
         # 1. For Reels/Videos: Try direct Meta crawler first (1-2s ultra fast, bypasses 429)
@@ -140,11 +151,14 @@ class InstagramDownloader:
 
         return result
 
-    async def _resolve_url(self, url: str) -> str:
-        """Resolve short/share Instagram URLs to full canonical /reel/ or /p/ URLs."""
+    async def _resolve_url(self, url: str) -> tuple[str, bool]:
+        """
+        Resolve short/share Instagram URLs to full canonical /reel/ or /p/ URLs.
+        Returns (resolved_url, is_unavailable).
+        """
         if "/share/" not in url and "/s/" not in url:
             canonical = _extract_canonical_instagram_url(url)
-            return canonical or url
+            return (canonical or url, False)
 
         import aiohttp
 
@@ -163,11 +177,16 @@ class InstagramDownloader:
                             canonical = _extract_canonical_instagram_url(next_val)
                             if canonical:
                                 logger.info(f"Resolved share link via next param: {url} -> {canonical}")
-                                return canonical
+                                return (canonical, False)
                         canonical = _extract_canonical_instagram_url(loc)
                         if canonical:
                             logger.info(f"Resolved share link via Location: {url} -> {canonical}")
-                            return canonical
+                            return (canonical, False)
+                    elif resp.status == 200:
+                        text = await resp.text(errors="replace")
+                        if "httpErrorPage" in text or "Sorry, this page isn't available" in text:
+                            logger.info(f"Instagram share link returned httpErrorPage (expired/deleted): {url}")
+                            return (url, True)
         except Exception as e:
             logger.debug(f"Location resolve failed for {url}: {e}")
 
@@ -181,6 +200,8 @@ class InstagramDownloader:
                 async with s.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
                     if resp.status == 200:
                         text = await resp.text(errors="replace")
+                        if "httpErrorPage" in text or "Sorry, this page isn't available" in text:
+                            return (url, True)
                         og_match = re.search(
                             r"property=[\"']og:url[\"']\s+content=[\"']([^\"']+)[\"']",
                             text,
@@ -189,7 +210,7 @@ class InstagramDownloader:
                             canonical = _extract_canonical_instagram_url(og_match.group(1))
                             if canonical:
                                 logger.info(f"Resolved share link via og:url: {url} -> {canonical}")
-                                return canonical
+                                return (canonical, False)
         except Exception as e:
             logger.info(f"fb crawler resolve failed for {url}: {e}")
 
@@ -197,18 +218,18 @@ class InstagramDownloader:
         try:
             api_url = f"https://api.microlink.io/?url={urllib.parse.quote(url, safe='')}"
             async with aiohttp.ClientSession() as s:
-                async with s.get(api_url, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+                async with s.get(api_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         target = (data.get("data") or {}).get("url", "")
                         canonical = _extract_canonical_instagram_url(target)
                         if canonical:
                             logger.info(f"Resolved share link via Microlink: {url} -> {canonical}")
-                            return canonical
+                            return (canonical, False)
         except Exception as e:
             logger.info(f"Microlink resolve failed for {url}: {e}")
 
-        return url
+        return (url, False)
 
     async def _download_with_ytdlp(self, url: str, user_id: int) -> DownloadResult:
         """Download using yt_dlp Python API in a thread."""
@@ -224,14 +245,6 @@ class InstagramDownloader:
             "quiet": True,
             "no_warnings": True,
             "max_filesize": config.file_limit.max_video_size_bytes,
-            "http_headers": {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/123.0.0.0 Safari/537.36"
-                ),
-                "Accept-Language": "en-US,en;q=0.9",
-            },
         }
 
         def _do_download():
@@ -517,13 +530,29 @@ class InstagramDownloader:
 
             info = await asyncio.to_thread(_fetch_ytdlp_photos)
             if info:
+                # If this post is a video, don't treat it as a photo post
+                if info.get("_type") != "playlist" and (
+                    info.get("ext") in ("mp4", "mov", "webm")
+                    or info.get("vcodec") not in (None, "none")
+                ):
+                    return DownloadResult(error="Post is a video, not a photo")
+
                 entries = info.get("entries") if (info.get("_type") == "playlist" or "entries" in info) else [info]
                 for entry in entries:
                     if not entry:
                         continue
+                    # Skip video elements in carousel
+                    if entry.get("vcodec") not in (None, "none") and entry.get("ext") in ("mp4", "mov", "webm"):
+                        continue
                     thumbs = entry.get("thumbnails") or []
-                    if thumbs:
-                        best = max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
+                    # Strictly filter out square cropped thumbnails (stp=c0... or /c0...)
+                    uncropped = [
+                        t for t in thumbs
+                        if "stp=c" not in (t.get("url") or "") and "/c0." not in (t.get("url") or "")
+                    ]
+                    target_thumbs = uncropped if uncropped else thumbs
+                    if target_thumbs:
+                        best = max(target_thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
                         u = best.get("url")
                         if u and u not in image_urls:
                             image_urls.append(u)

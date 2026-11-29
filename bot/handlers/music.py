@@ -113,7 +113,12 @@ async def on_find_music(callback: CallbackQuery) -> None:
         # Download video
         dl = await instagram_downloader.download_video(url, telegram_id)
         if not dl.success:
-            err = "video_private" if dl.is_private else "video_error"
+            if dl.is_private:
+                err = "video_private"
+            elif dl.error == "link_unavailable":
+                err = "link_unavailable"
+            else:
+                err = "video_error"
             await callback.message.edit_text(t(err, lang))
             await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message=dl.error)
             return
