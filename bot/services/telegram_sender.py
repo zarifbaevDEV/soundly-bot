@@ -61,6 +61,52 @@ class TelegramSender:
             logger.error(f"Failed to send video to {chat_id}: {e}")
             return False
 
+    async def send_photo(
+        self,
+        chat_id: int,
+        photo_path: Path,
+        caption: Optional[str] = None,
+    ) -> bool:
+        """Send a single photo to a Telegram chat."""
+        try:
+            photo_file = FSInputFile(str(photo_path))
+            await self.bot.send_photo(
+                chat_id=chat_id,
+                photo=photo_file,
+                caption=caption,
+            )
+            logger.info(f"Photo sent to chat {chat_id}: {photo_path.name}")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to send photo to {chat_id}: {e}")
+            return False
+
+    async def send_media_group(
+        self,
+        chat_id: int,
+        media_paths: list[Path],
+        caption: Optional[str] = None,
+    ) -> bool:
+        """Send an album of photos/videos to a Telegram chat."""
+        try:
+            from aiogram.types import InputMediaPhoto, InputMediaVideo
+
+            for chunk in [media_paths[i:i + 10] for i in range(0, len(media_paths), 10)]:
+                media = []
+                for idx, path in enumerate(chunk):
+                    f = FSInputFile(str(path))
+                    cap = caption if idx == 0 else None
+                    if path.suffix.lower() in (".mp4", ".mov", ".mkv", ".webm"):
+                        media.append(InputMediaVideo(media=f, caption=cap))
+                    else:
+                        media.append(InputMediaPhoto(media=f, caption=cap))
+                await self.bot.send_media_group(chat_id=chat_id, media=media)
+            logger.info(f"Media group ({len(media_paths)} items) sent to chat {chat_id}")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to send media group to {chat_id}: {e}")
+            return False
+
     async def send_audio(
         self,
         chat_id: int,

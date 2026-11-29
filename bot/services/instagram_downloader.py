@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -18,7 +18,9 @@ logger = logging.getLogger(__name__)
 class DownloadResult:
     """Result of an Instagram download operation."""
     success: bool = False
+    media_type: str = "video"  # "video" | "photo" | "album"
     file_path: Optional[Path] = None
+    media_files: list[Path] = field(default_factory=list)
     thumbnail_path: Optional[Path] = None
     title: Optional[str] = None
     track: Optional[str] = None
@@ -84,7 +86,15 @@ class InstagramDownloader:
         except Exception as e:
             logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
 
-        # 3. Fallback: Try RapidAPI if configured
+        # 3. Fallback: Check if it is a photo post or carousel (/p/)
+        try:
+            photo_result = await self._download_post_photos(resolved_url, user_id)
+            if photo_result.success:
+                return photo_result
+        except Exception as e:
+            logger.debug(f"Photo post download skipped: {e}")
+
+        # 4. Fallback: Try RapidAPI if configured
         if self._rapidapi_key:
             try:
                 result = await self._download_with_rapidapi(resolved_url, user_id)
@@ -386,6 +396,103 @@ class InstagramDownloader:
         except Exception as e:
             result.error = str(e)
 
+        return result
+
+    async def _download_post_photos(self, url: str, user_id: int) -> DownloadResult:
+        """Download photos from an Instagram post (single or carousel)."""
+        import aiohttp
+        import urllib.parse
+
+        result = DownloadResult()
+        user_dir = file_manager.create_user_temp_dir(user_id)
+        image_urls = []
+
+        # 1. Official oEmbed API
+        try:
+            oembed_api = "https://www.instagram.com/api/v1/oembed/?url=" + urllib.parse.quote(url)
+            async with aiohttp.ClientSession() as session:
+                async with session.get(oembed_api, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        thumb = data.get("thumbnail_url")
+                        if thumb:
+                            image_urls.append(thumb)
+                            result.title = data.get("title", "")
+                            result.artist = data.get("author_name", "")
+        except Exception as e:
+            logger.debug(f"oEmbed photo check failed for {url}: {e}")
+
+        # 2. Meta link preview crawler (og:image and carousel CDN URLs)
+        try:
+            fb_headers = {
+                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            }
+            async with aiohttp.ClientSession(headers=fb_headers) as session:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+                    if resp.status == 200:
+                        text = await resp.text(errors="replace")
+                        for m in re.finditer(r"property=[\"\']og:image[\"\']\s+content=[\"\']([^\"\'\s]+)[\"\']", text):
+                            img = m.group(1).replace("&amp;", "&")
+                            if img not in image_urls:
+                                image_urls.append(img)
+                        for cm in re.finditer(r"https://scontent[^\s\"\'<>\\)]+", text):
+                            cimg = cm.group(0).replace("&amp;", "&").replace(r"\/", "/")
+                            if (".jpg" in cimg or ".png" in cimg or ".webp" in cimg) and cimg not in image_urls:
+                                image_urls.append(cimg)
+        except Exception as e:
+            logger.debug(f"fb crawler photo check failed for {url}: {e}")
+
+        # 3. Microlink API
+        if not image_urls:
+            try:
+                m_api = "https://api.microlink.io/?url=" + urllib.parse.quote(url)
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(m_api, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            m_img = (data.get("data") or {}).get("image", {}).get("url")
+                            if m_img and m_img not in image_urls:
+                                image_urls.append(m_img)
+            except Exception as e:
+                logger.debug(f"Microlink photo check failed for {url}: {e}")
+
+        if not image_urls:
+            result.error = "No photos found in post."
+            return result
+
+        # Download found images (max 10 for a carousel)
+        downloaded_paths = []
+        async with aiohttp.ClientSession() as session:
+            for idx, img_url in enumerate(image_urls[:10]):
+                try:
+                    img_path = user_dir / f"ig_photo_{idx + 1}.jpg"
+                    async with session.get(img_url, timeout=aiohttp.ClientTimeout(total=15)) as img_resp:
+                        if img_resp.status == 200:
+                            with open(img_path, "wb") as f:
+                                async for chunk in img_resp.content.iter_chunked(16384):
+                                    f.write(chunk)
+                            if img_path.exists() and img_path.stat().st_size > 1024:
+                                downloaded_paths.append(img_path)
+                except Exception as e:
+                    logger.debug(f"Failed downloading image {idx}: {e}")
+
+        if not downloaded_paths:
+            result.error = "Failed to download photos."
+            return result
+
+        result.success = True
+        if len(downloaded_paths) == 1:
+            result.media_type = "photo"
+            result.file_path = downloaded_paths[0]
+            result.filesize = downloaded_paths[0].stat().st_size
+        else:
+            result.media_type = "album"
+            result.media_files = downloaded_paths
+            result.file_path = downloaded_paths[0]
+            result.filesize = sum(p.stat().st_size for p in downloaded_paths)
+
+        logger.info(f"Downloaded {len(downloaded_paths)} photo(s) from Instagram post: {url}")
         return result
 
 
