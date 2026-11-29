@@ -87,16 +87,8 @@ class InstagramDownloader:
             result.error = "link_unavailable"
             return result
 
-        # 1. For Reels/Videos: Try direct Meta crawler first (1-2s ultra fast, bypasses 429)
+        # 1. For Reels/Videos: go straight to yt-dlp (1 clean request, avoids triggering 429)
         if "/reel/" in resolved_url or "/reels/" in resolved_url or "/tv/" in resolved_url:
-            try:
-                crawler_result = await self._download_with_meta_crawler(resolved_url, user_id)
-                if crawler_result.success:
-                    return crawler_result
-            except Exception as e:
-                logger.debug(f"Meta crawler skipped for {resolved_url}: {e}")
-
-            # 2. Try yt-dlp
             try:
                 result = await self._download_with_ytdlp(resolved_url, user_id)
                 if result.success:
@@ -104,46 +96,45 @@ class InstagramDownloader:
             except Exception as e:
                 logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
 
-            # 3. Try Instaloader for reels
-            try:
-                il_result = await self._download_with_instaloader(resolved_url, user_id)
-                if il_result.success:
-                    return il_result
-            except Exception as e:
-                logger.debug(f"Instaloader failed for {resolved_url}: {e}")
+            # Only try Instaloader if yt-dlp did NOT get 429 rate-limited
+            if not (result.error and "429" in result.error):
+                try:
+                    il_result = await self._download_with_instaloader(resolved_url, user_id)
+                    if il_result.success:
+                        return il_result
+                except Exception as e:
+                    logger.debug(f"Instaloader failed for {resolved_url}: {e}")
 
         else:
-            # Post (/p/): could be video, single photo, or carousel album
-            try:
-                crawler_result = await self._download_with_meta_crawler(resolved_url, user_id)
-                if crawler_result.success:
-                    return crawler_result
-            except Exception as e:
-                logger.debug(f"Meta crawler post check failed for {resolved_url}: {e}")
-
-            # Check if it is a photo post or carousel album
+            # Post (/p/): single photo, carousel album, or video post
+            is_video_post = False
             try:
                 photo_result = await self._download_post_photos(resolved_url, user_id)
                 if photo_result.success:
                     return photo_result
+                if photo_result.error and "video" in photo_result.error.lower():
+                    is_video_post = True
+                if photo_result.error and "429" in photo_result.error:
+                    result.error = photo_result.error
             except Exception as e:
                 logger.debug(f"Photo post download skipped: {e}")
 
-            # Try yt-dlp
-            try:
-                result = await self._download_with_ytdlp(resolved_url, user_id)
-                if result.success:
-                    return result
-            except Exception as e:
-                logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
+            # Try yt-dlp for video posts (or if photo extraction didn't get 429)
+            if is_video_post or not (result.error and "429" in result.error):
+                try:
+                    result = await self._download_with_ytdlp(resolved_url, user_id)
+                    if result.success:
+                        return result
+                except Exception as e:
+                    logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
 
-            # Try Instaloader
-            try:
-                il_result = await self._download_with_instaloader(resolved_url, user_id)
-                if il_result.success:
-                    return il_result
-            except Exception as e:
-                logger.debug(f"Instaloader failed for {resolved_url}: {e}")
+            if not (result.error and "429" in result.error):
+                try:
+                    il_result = await self._download_with_instaloader(resolved_url, user_id)
+                    if il_result.success:
+                        return il_result
+                except Exception as e:
+                    logger.debug(f"Instaloader failed for {resolved_url}: {e}")
 
         # Fallback: Try RapidAPI if configured
         if self._rapidapi_key:
