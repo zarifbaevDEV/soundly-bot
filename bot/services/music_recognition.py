@@ -66,7 +66,20 @@ class MusicRecognition:
         result = RecognitionResult()
         audd_api_error: Optional[str] = None
 
-        # 1. Try AudD API if token is configured
+        # 1. Try ACRCloud (Primary official audio fingerprinting)
+        if self._acrcloud.access_key and self._acrcloud.access_secret:
+            try:
+                acr_res = await self._recognize_acrcloud(audio_path)
+                if acr_res.success:
+                    logger.info(
+                        f"ACRCloud recognized: {acr_res.artist} - {acr_res.title} "
+                        f"(confidence: {acr_res.confidence:.1f}%)"
+                    )
+                    return acr_res
+            except Exception as e:
+                logger.warning(f"ACRCloud recognition failed: {e}")
+
+        # 2. Try AudD API if token is configured
         if self._audd.api_token:
             try:
                 result = await self._recognize_audd(audio_path)
@@ -80,7 +93,7 @@ class MusicRecognition:
             except Exception as e:
                 logger.warning(f"AudD recognition failed: {e}")
 
-        # 2. Try Shazam (shazamio - real audio fingerprinting)
+        # 3. Fallback: Shazam (shazamio)
         try:
             shazam_res = await self._recognize_shazam(audio_path)
             if shazam_res.success:
@@ -90,19 +103,6 @@ class MusicRecognition:
                 audd_api_error = shazam_res.api_error
         except Exception as e:
             logger.warning(f"Shazam recognition failed: {e}")
-
-        # 3. Fallback: ACRCloud (if configured)
-        if self._acrcloud.access_key and self._acrcloud.access_secret:
-            try:
-                acr_res = await self._recognize_acrcloud(audio_path)
-                if acr_res.success:
-                    logger.info(
-                        f"ACRCloud recognized: {acr_res.artist} - {acr_res.title} "
-                        f"(confidence: {acr_res.confidence:.1f}%)"
-                    )
-                    return acr_res
-            except Exception as e:
-                logger.warning(f"ACRCloud recognition failed: {e}")
 
         if audd_api_error:
             result.api_error = audd_api_error

@@ -94,10 +94,10 @@ async def main() -> None:
         logger.critical("BOT_TOKEN is not configured. See .env.example")
         sys.exit(1)
 
-    logger.info("Music recognition: Shazam (shazamio) enabled by default (no API key needed).")
-
     if config.acrcloud.access_key and config.acrcloud.access_secret:
-        logger.info("ACRCloud fallback enabled.")
+        logger.info("Music recognition: ACRCloud (Primary) enabled.")
+    else:
+        logger.info("Music recognition: Shazam fallback enabled.")
     if config.audd.api_token:
         logger.info("AudD fallback enabled.")
     if config.instagram.rapidapi_key:
