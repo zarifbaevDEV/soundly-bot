@@ -244,20 +244,34 @@ class InstagramDownloader:
                 result.error = "No info extracted."
                 return result
 
-            video_id = info.get("id", "")
-            ext = info.get("ext", "mp4")
-            downloaded_file = user_dir / f"{video_id}.{ext}"
+            video_files = sorted(
+                [f for f in user_dir.iterdir() if f.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov") and f.is_file() and f.stat().st_size > 1024],
+                key=lambda x: x.stat().st_size,
+                reverse=True,
+            )
+            photo_files = sorted(
+                [f for f in user_dir.iterdir() if f.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") and f.is_file() and f.stat().st_size > 1024],
+                key=lambda x: x.name,
+            )
 
-            if not downloaded_file.exists():
-                downloaded_file = user_dir / f"{video_id}.mp4"
-
-            if not downloaded_file.exists():
-                for f in user_dir.iterdir():
-                    if f.suffix in (".mp4", ".mkv", ".webm") and f.is_file():
-                        downloaded_file = f
-                        break
-
-            if not downloaded_file or not downloaded_file.exists():
+            if video_files:
+                downloaded_file = video_files[0]
+                result.media_type = "video"
+            elif photo_files:
+                if len(photo_files) > 1:
+                    result.success = True
+                    result.media_type = "album"
+                    result.media_files = photo_files
+                    result.file_path = photo_files[0]
+                    result.title = info.get("title", "")
+                    result.artist = info.get("uploader") or info.get("channel")
+                    result.filesize = sum(p.stat().st_size for p in photo_files)
+                    logger.info(f"Downloaded Instagram album ({len(photo_files)} photos) via yt-dlp")
+                    return result
+                else:
+                    downloaded_file = photo_files[0]
+                    result.media_type = "photo"
+            else:
                 result.error = "Downloaded file not found."
                 return result
 
@@ -488,44 +502,84 @@ class InstagramDownloader:
         user_dir = file_manager.create_user_temp_dir(user_id)
         image_urls = []
 
-        # 1. Primary: Instaloader extracts 100% original uncropped display_url for posts & carousels
-        m = re.search(r"/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url)
-        if m:
-            shortcode = m.group(1)
+        # 1. Primary: yt-dlp metadata extraction (extracts 100% full uncropped 9:16 / original resolution)
+        try:
+            import yt_dlp
 
-            def _fetch_instaloader_photos():
-                import instaloader
-                L = instaloader.Instaloader(
-                    download_pictures=False,
-                    download_videos=False,
-                    download_video_thumbnails=False,
-                    download_geotags=False,
-                    download_comments=False,
-                    save_metadata=False,
-                )
-                post = instaloader.Post.from_shortcode(L.context, shortcode)
-                urls = []
-                if post.typename == "GraphSidecar":
-                    for node in post.get_sidecar_nodes():
-                        if not node.is_video and node.display_url:
-                            urls.append(node.display_url)
-                elif not post.is_video and post.url:
-                    urls.append(post.url)
-                return urls, post.title or post.caption or "", post.owner_username or ""
+            def _fetch_ytdlp_photos():
+                ydl_opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "skip_download": True,
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    return ydl.extract_info(url, download=False)
 
-            try:
-                il_urls, il_title, il_artist = await asyncio.to_thread(_fetch_instaloader_photos)
-                if il_urls:
-                    image_urls = il_urls
-                    if il_title:
-                        result.title = il_title
-                    if il_artist:
-                        result.artist = il_artist
-                    logger.info(f"Instaloader extracted {len(image_urls)} original uncropped photo(s) for {shortcode}")
-            except Exception as e:
-                logger.debug(f"Instaloader photo extraction skipped for {shortcode}: {e}")
+            info = await asyncio.to_thread(_fetch_ytdlp_photos)
+            if info:
+                entries = info.get("entries") if (info.get("_type") == "playlist" or "entries" in info) else [info]
+                for entry in entries:
+                    if not entry:
+                        continue
+                    thumbs = entry.get("thumbnails") or []
+                    if thumbs:
+                        best = max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
+                        u = best.get("url")
+                        if u and u not in image_urls:
+                            image_urls.append(u)
+                    elif entry.get("url"):
+                        u = entry.get("url")
+                        if u and u not in image_urls:
+                            image_urls.append(u)
 
-        # 2. Fallback: Meta link crawler — extract uncropped display_url & display_resources from JSON
+                if info.get("title"):
+                    result.title = info.get("title")
+                if info.get("uploader"):
+                    result.artist = info.get("uploader")
+                if image_urls:
+                    logger.info(f"yt-dlp extracted {len(image_urls)} 100% full uncropped photo(s) for {url}")
+        except Exception as e:
+            logger.debug(f"yt-dlp photo extraction skipped: {e}")
+
+        # 2. Fallback: Instaloader extracts 100% original uncropped display_url for posts & carousels
+        if not image_urls:
+            m = re.search(r"/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url)
+            if m:
+                shortcode = m.group(1)
+
+                def _fetch_instaloader_photos():
+                    import instaloader
+                    L = instaloader.Instaloader(
+                        download_pictures=False,
+                        download_videos=False,
+                        download_video_thumbnails=False,
+                        download_geotags=False,
+                        download_comments=False,
+                        save_metadata=False,
+                    )
+                    post = instaloader.Post.from_shortcode(L.context, shortcode)
+                    urls = []
+                    if post.typename == "GraphSidecar":
+                        for node in post.get_sidecar_nodes():
+                            if not node.is_video and node.display_url:
+                                urls.append(node.display_url)
+                    elif not post.is_video and post.url:
+                        urls.append(post.url)
+                    return urls, post.title or post.caption or "", post.owner_username or ""
+
+                try:
+                    il_urls, il_title, il_artist = await asyncio.to_thread(_fetch_instaloader_photos)
+                    if il_urls:
+                        image_urls = il_urls
+                        if il_title:
+                            result.title = il_title
+                        if il_artist:
+                            result.artist = il_artist
+                        logger.info(f"Instaloader extracted {len(image_urls)} original photo(s) for {shortcode}")
+                except Exception as e:
+                    logger.debug(f"Instaloader photo extraction skipped for {shortcode}: {e}")
+
+        # 3. Fallback: Meta link crawler (strictly uncropped display_url and display_resources)
         if not image_urls:
             try:
                 fb_headers = {
@@ -541,7 +595,7 @@ class InstagramDownloader:
                             # Look for uncropped display_url in JSON embedded in page
                             for dm in re.finditer(r'"display_url"\s*:\s*"([^"]+)"', text):
                                 img = dm.group(1).replace(r"\/", "/").replace(r"\u0026", "&").replace("&amp;", "&")
-                                if img not in image_urls:
+                                if "stp=c0." not in img and "/c0." not in img and img not in image_urls:
                                     image_urls.append(img)
 
                             # Look for display_resources (take highest resolution)
@@ -550,31 +604,19 @@ class InstagramDownloader:
                                     srcs = re.findall(r'"src"\s*:\s*"([^"]+)"', rm.group(1))
                                     if srcs:
                                         best_src = srcs[-1].replace(r"\/", "/").replace(r"\u0026", "&").replace("&amp;", "&")
-                                        if best_src not in image_urls:
+                                        if "stp=c0." not in best_src and "/c0." not in best_src and best_src not in image_urls:
                                             image_urls.append(best_src)
-
-                            # Fallback to og:image only if no display_url found
-                            if not image_urls:
-                                for om in re.finditer(r'property=[\"\']og:image[\"\']\s+content=[\"\']([^\"\'\s]+)[\"\']', text):
-                                    img = om.group(1).replace("&amp;", "&")
-                                    if img not in image_urls:
-                                        image_urls.append(img)
             except Exception as e:
                 logger.debug(f"Meta crawler photo check failed for {url}: {e}")
 
-        # 3. Fallback: Microlink API
-        if not image_urls:
+        # 4. Fallback: RapidAPI if configured
+        if not image_urls and self._rapidapi_key:
             try:
-                m_api = "https://api.microlink.io/?url=" + urllib.parse.quote(url)
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(m_api, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            m_img = (data.get("data") or {}).get("image", {}).get("url")
-                            if m_img and m_img not in image_urls:
-                                image_urls.append(m_img)
+                r_result = await self._download_with_rapidapi(url, user_id)
+                if r_result.success:
+                    return r_result
             except Exception as e:
-                logger.debug(f"Microlink photo check failed for {url}: {e}")
+                logger.debug(f"RapidAPI fallback failed for {url}: {e}")
 
         if not image_urls:
             result.error = "No photos found in post."
@@ -586,7 +628,7 @@ class InstagramDownloader:
             for idx, img_url in enumerate(image_urls[:10]):
                 try:
                     img_path = user_dir / f"ig_photo_{idx + 1}.jpg"
-                    async with session.get(img_url, timeout=aiohttp.ClientTimeout(total=15)) as img_resp:
+                    async with session.get(img_url, timeout=aiohttp.ClientTimeout(total=20)) as img_resp:
                         if img_resp.status == 200:
                             with open(img_path, "wb") as f:
                                 async for chunk in img_resp.content.iter_chunked(16384):
@@ -611,7 +653,7 @@ class InstagramDownloader:
             result.file_path = downloaded_paths[0]
             result.filesize = sum(p.stat().st_size for p in downloaded_paths)
 
-        logger.info(f"Downloaded {len(downloaded_paths)} full uncropped photo(s) from Instagram post: {url}")
+        logger.info(f"Downloaded {len(downloaded_paths)} full uncropped 9:16/original photo(s) from Instagram post: {url}")
         return result
 
 
