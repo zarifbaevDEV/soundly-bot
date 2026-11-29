@@ -182,7 +182,7 @@ class YouTubeAudioDownloader:
 
         def _fetch():
             last_err = None
-            for client in ("WEB", "ANDROID", "IOS"):
+            for client in ("ANDROID", "IOS", "WEB"):
                 try:
                     yt = YouTube(youtube_url, client=client)
                     stream = yt.streams.get_audio_only()
@@ -319,7 +319,7 @@ class YouTubeAudioDownloader:
             from pytubefix import YouTube
 
             def _fetch_ptf():
-                for client in ("WEB", "ANDROID", "IOS"):
+                for client in ("ANDROID", "IOS", "WEB"):
                     try:
                         yt = YouTube(youtube_url, client=client)
                         stream = (

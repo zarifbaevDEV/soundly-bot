@@ -56,12 +56,27 @@ class MusicSearch:
 
     async def search_by_recognition(self, artist: str, title: str) -> MusicSearchResult:
         """
-        Search for tracks after Shazam recognition.
+        Search for tracks after music recognition.
 
         Searches for the original song and variations.
         """
-        query = f"{artist} - {title}"
-        return await self.search_by_name(query)
+        artist = (artist or "").strip()
+        title = (title or "").strip()
+
+        if artist and title:
+            query = f"{artist} - {title}"
+        elif title:
+            query = title
+        else:
+            query = artist
+
+        res = await self.search_by_name(query)
+        if not res.success and artist and title:
+            # Broader retry using just the track title
+            logger.info(f"Retrying search with title only: '{title}'")
+            res = await self.search_by_name(title)
+
+        return res
 
 
 music_search = MusicSearch()

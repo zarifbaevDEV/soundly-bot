@@ -273,22 +273,27 @@ class MusicRecognition:
         form.add_field("sample_bytes", str(len(audio_data)))
         form.add_field("timestamp", timestamp)
 
-        url = f"https://{self._acrcloud.host}/v1/identify"
+        host = (self._acrcloud.host or "").replace("https://", "").replace("http://", "").strip("/")
+        if not host:
+            host = "identify-ap-southeast-1.acrcloud.com"
+        url = f"https://{host}/v1/identify"
 
         async with aiohttp.ClientSession() as session:
             async with session.post(
-                url, data=form, timeout=aiohttp.ClientTimeout(total=25)
+                url, data=form, timeout=aiohttp.ClientTimeout(total=20)
             ) as resp:
                 if resp.status != 200:
                     result.api_error = "unavailable"
                     result.error = f"ACRCloud returned status {resp.status}"
+                    logger.warning(f"ACRCloud HTTP {resp.status}")
                     return result
 
                 data = await resp.json()
 
         status_code = data.get("status", {}).get("code", -1)
+        status_msg = data.get("status", {}).get("msg", "Unknown error")
         if status_code != 0:
-            status_msg = data.get("status", {}).get("msg", "Unknown error")
+            logger.info(f"ACRCloud status code={status_code}: {status_msg}")
             if status_code == 1001:
                 result.error = "No music recognized in audio."
             else:

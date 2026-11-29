@@ -104,19 +104,16 @@ class AudioExtractor:
         duration: Optional[int] = None,
         start_time: float = 0.0,
     ) -> bool:
-        """Extract audio from a video file using FFmpeg."""
-        cmd = [
-            _get_ffmpeg(),
-            "-y",
-            "-i", str(video_path),
-            "-ss", str(start_time),
-        ]
+        """Extract audio from a video file using FFmpeg with fast seeking."""
+        cmd = [_get_ffmpeg(), "-y"]
 
+        if start_time > 0:
+            cmd.extend(["-ss", str(start_time)])
         if duration:
             cmd.extend(["-t", str(duration)])
 
-        # Output format optimized for audio fingerprinting
         cmd.extend([
+            "-i", str(video_path),
             "-vn",              # No video
             "-ac", "1",         # Mono
             "-ar", "44100",     # 44.1 kHz sample rate
@@ -131,7 +128,7 @@ class AudioExtractor:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            _, stderr = await asyncio.wait_for(process.communicate(), timeout=60)
+            _, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
 
             if process.returncode != 0:
                 error_msg = stderr.decode("utf-8", errors="replace")[:300]
@@ -158,13 +155,21 @@ class AudioExtractor:
         output_dir: Path,
         offset_ratio: float = 0.25,
     ) -> Optional[Path]:
-        """Extract a 12-second audio segment optimized for ultra-fast music recognition."""
+        """Extract an audio segment optimized for ultra-fast music recognition."""
         tag = int(offset_ratio * 100)
         output_path = output_dir / f"{video_path.stem}_audio_{tag}.wav"
 
-        # Start 3s in to avoid intro silence, extract 12s (optimal for ACRCloud/AudD)
-        start_time = 3.0 if offset_ratio <= 0.3 else 10.0
-        segment_duration = 12
+        duration = await self._get_duration(video_path)
+        if duration <= 0:
+            duration = 15.0
+
+        segment_duration = min(12, max(3, int(duration)))
+
+        if duration <= segment_duration + 1.0:
+            start_time = 0.0
+        else:
+            max_start = max(0.0, duration - segment_duration)
+            start_time = min(max_start, duration * offset_ratio)
 
         success = await self.extract_audio(
             video_path=video_path,
@@ -172,6 +177,15 @@ class AudioExtractor:
             duration=segment_duration,
             start_time=start_time,
         )
+
+        if not success and start_time > 0.0:
+            # Fallback: start from beginning
+            success = await self.extract_audio(
+                video_path=video_path,
+                output_path=output_path,
+                duration=segment_duration,
+                start_time=0.0,
+            )
 
         return output_path if success else None
 

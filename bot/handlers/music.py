@@ -118,40 +118,71 @@ async def on_find_music(callback: CallbackQuery) -> None:
             await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message=dl.error)
             return
 
-        await callback.message.edit_text(t("fingerprinting_music", lang))
-
-        # Extract audio & recognize (try 25% offset first, then 55% if needed)
-        user_dir = file_manager.create_user_temp_dir(telegram_id)
-        audio_path = await audio_extractor.extract_for_recognition(dl.file_path, user_dir, offset_ratio=0.25)
-        if not audio_path:
-            await callback.message.edit_text(t("music_error", lang))
-            await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message="Audio extraction failed")
+        # Check if downloaded media is a photo post without audio
+        if dl.media_type in ("photo", "album") and not (dl.track or dl.artist):
+            await callback.message.edit_text(t("no_audio_in_video", lang))
+            await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message="No audio in post")
             return
 
-        recognition = await music_recognition.recognize(audio_path)
-        if not recognition.success and (dl.duration or 0) > 15:
-            audio_path_2 = await audio_extractor.extract_for_recognition(dl.file_path, user_dir, offset_ratio=0.55)
-            if audio_path_2:
-                recognition = await music_recognition.recognize(audio_path_2)
+        from bot.services.music_recognition import RecognitionResult
+        recognition: RecognitionResult | None = None
 
-        # Try tempo-normalized audio if Shazam missed slowed/sped-up phonk or TikTok remixes
-        if not recognition.success:
-            for tempo in (1.18, 0.85):
-                adj_path = await audio_extractor.adjust_tempo(audio_path, tempo)
-                if adj_path:
-                    recognition = await music_recognition.recognize(adj_path)
-                    if recognition.success:
-                        break
+        # If metadata from Instagram post already contains track/artist
+        if dl.track or dl.artist:
+            recognition = RecognitionResult(
+                success=True,
+                provider="Instagram",
+                artist=dl.artist or "",
+                title=dl.track or "",
+            )
 
-        # Fallback to Instagram's own track/artist metadata if Shazam missed (e.g. slowed/cover/niche)
-        if not recognition.success and (dl.track or dl.artist):
-            recognition.success = True
-            recognition.artist = dl.artist or ""
-            recognition.title = dl.track or ""
+        # Otherwise extract audio from video and run audio fingerprinting
+        if not recognition or not recognition.success:
+            if not dl.file_path or not dl.file_path.exists():
+                await callback.message.edit_text(t("video_error", lang))
+                await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message="File not found")
+                return
 
-        if not recognition.success:
+            await callback.message.edit_text(t("fingerprinting_music", lang))
+
+            user_dir = file_manager.create_user_temp_dir(telegram_id)
+            audio_path = await audio_extractor.extract_for_recognition(dl.file_path, user_dir, offset_ratio=0.25)
+            if not audio_path:
+                has_audio = await audio_extractor.has_audio_stream(dl.file_path)
+                if not has_audio:
+                    await callback.message.edit_text(t("no_audio_in_video", lang))
+                else:
+                    await callback.message.edit_text(t("music_error", lang))
+                await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message="Audio extraction failed")
+                return
+
+            recognition = await music_recognition.recognize(audio_path)
+            if not recognition.success and (dl.duration or 0) > 15:
+                audio_path_2 = await audio_extractor.extract_for_recognition(dl.file_path, user_dir, offset_ratio=0.55)
+                if audio_path_2:
+                    rec2 = await music_recognition.recognize(audio_path_2)
+                    if rec2.success:
+                        recognition = rec2
+
+            # Try tempo-normalized audio if Shazam missed slowed/sped-up phonk or TikTok remixes
+            if not recognition.success:
+                for tempo in (1.18, 0.85):
+                    adj_path = await audio_extractor.adjust_tempo(audio_path, tempo)
+                    if adj_path:
+                        rec_tempo = await music_recognition.recognize(adj_path)
+                        if rec_tempo.success:
+                            recognition = rec_tempo
+                            break
+
+            # Fallback to Instagram's own track/artist metadata if fingerprinting missed
+            if not recognition.success and (dl.track or dl.artist):
+                recognition.success = True
+                recognition.artist = dl.artist or ""
+                recognition.title = dl.track or ""
+
+        if not recognition or not recognition.success:
             await callback.message.edit_text(t("recognition_not_found", lang), reply_markup=get_no_music_keyboard(lang))
-            await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message=recognition.error)
+            await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message=getattr(recognition, "error", "Not recognized"))
             return
 
         await MusicHistoryRepository.create(

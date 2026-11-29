@@ -68,33 +68,65 @@ class InstagramDownloader:
             result.error = "Could not resolve share link."
             return result
 
-        # 1. Try proxy mirrors (kkinstagram / eeinstagram) first — ultra fast (1-2s) & bypasses Railway 429
-        try:
-            proxy_result = await self._download_with_proxy(resolved_url, user_id)
-            if proxy_result.success:
-                return proxy_result
-            if proxy_result.error == "file_too_large":
-                return proxy_result
-        except Exception as e:
-            logger.debug(f"Proxy download skipped for {resolved_url}: {e}")
+        # 1. For Reels/Videos: Try direct Meta crawler first (1-2s ultra fast, bypasses 429)
+        if "/reel/" in resolved_url or "/reels/" in resolved_url or "/tv/" in resolved_url:
+            try:
+                crawler_result = await self._download_with_meta_crawler(resolved_url, user_id)
+                if crawler_result.success:
+                    return crawler_result
+            except Exception as e:
+                logger.debug(f"Meta crawler skipped for {resolved_url}: {e}")
 
-        # 2. Try yt-dlp
-        try:
-            result = await self._download_with_ytdlp(resolved_url, user_id)
-            if result.success:
-                return result
-        except Exception as e:
-            logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
+            # 2. Try yt-dlp
+            try:
+                result = await self._download_with_ytdlp(resolved_url, user_id)
+                if result.success:
+                    return result
+            except Exception as e:
+                logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
 
-        # 3. Fallback: Check if it is a photo post or carousel (/p/)
-        try:
-            photo_result = await self._download_post_photos(resolved_url, user_id)
-            if photo_result.success:
-                return photo_result
-        except Exception as e:
-            logger.debug(f"Photo post download skipped: {e}")
+            # 3. Try Instaloader for reels
+            try:
+                il_result = await self._download_with_instaloader(resolved_url, user_id)
+                if il_result.success:
+                    return il_result
+            except Exception as e:
+                logger.debug(f"Instaloader failed for {resolved_url}: {e}")
 
-        # 4. Fallback: Try RapidAPI if configured
+        else:
+            # Post (/p/): could be video, single photo, or carousel album
+            try:
+                crawler_result = await self._download_with_meta_crawler(resolved_url, user_id)
+                if crawler_result.success:
+                    return crawler_result
+            except Exception as e:
+                logger.debug(f"Meta crawler post check failed for {resolved_url}: {e}")
+
+            # Check if it is a photo post or carousel album
+            try:
+                photo_result = await self._download_post_photos(resolved_url, user_id)
+                if photo_result.success:
+                    return photo_result
+            except Exception as e:
+                logger.debug(f"Photo post download skipped: {e}")
+
+            # Try yt-dlp
+            try:
+                result = await self._download_with_ytdlp(resolved_url, user_id)
+                if result.success:
+                    return result
+            except Exception as e:
+                logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
+
+            # Try Instaloader
+            try:
+                il_result = await self._download_with_instaloader(resolved_url, user_id)
+                if il_result.success:
+                    return il_result
+            except Exception as e:
+                logger.debug(f"Instaloader failed for {resolved_url}: {e}")
+
+        # Fallback: Try RapidAPI if configured
         if self._rapidapi_key:
             try:
                 result = await self._download_with_rapidapi(resolved_url, user_id)
@@ -266,55 +298,101 @@ class InstagramDownloader:
             result.error = str(e)
             return result
 
-    async def _download_with_proxy(self, url: str, user_id: int) -> DownloadResult:
-        """Fallback: download via kkinstagram.com or eeinstagram.com proxy mirrors."""
+    async def _download_with_meta_crawler(self, url: str, user_id: int) -> DownloadResult:
+        """Direct video extraction using Meta crawler headers (ultra-fast CDN download)."""
         import aiohttp
 
         result = DownloadResult()
         user_dir = file_manager.create_user_temp_dir(user_id)
-        headers = {"User-Agent": "TelegramBot (like TwitterBot)"}
-
-        # 1. Try kkinstagram (redirects straight to video/mp4 on scontent.cdninstagram.com)
-        kk_url = re.sub(r"https?://(?:www\.|m\.)?instagram\.com", "https://www.kkinstagram.com", url)
-        output_path = user_dir / f"ig_{hash(url) & 0xFFFFFFFF}.mp4"
+        fb_headers = {
+            "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
 
         try:
-            async with aiohttp.ClientSession(headers=headers) as session:
-                async with session.get(kk_url, timeout=aiohttp.ClientTimeout(total=45)) as resp:
-                    ct = resp.headers.get("Content-Type", "").lower()
-                    if resp.status == 200 and "video" in ct:
-                        ok = await self._save_stream(resp, output_path, result)
-                        if ok:
-                            logger.info(f"Downloaded Instagram video via kkinstagram: {output_path.name}, size={result.filesize}")
-                            return result
-                        if result.error == "file_too_large":
-                            return result
-        except Exception as e:
-            logger.info(f"kkinstagram failed for {url}: {e}")
+            async with aiohttp.ClientSession(headers=fb_headers) as session:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                    if resp.status != 200:
+                        return result
+                    html_text = await resp.text(errors="replace")
 
-        # 2. Try eeinstagram (returns HTML with og:video meta tag)
-        ee_url = re.sub(r"https?://(?:www\.|m\.)?instagram\.com", "https://www.eeinstagram.com", url)
-        try:
-            async with aiohttp.ClientSession(headers=headers) as session:
-                async with session.get(ee_url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                    if resp.status == 200:
-                        html_text = await resp.text(errors="replace")
-                        m = re.search(
-                            r"property=[\"']og:video(?::secure_url)?[\"']\s+content=[\"']([^\"']+)[\"']",
-                            html_text,
-                        )
-                        if m:
-                            video_src = m.group(1)
-                            if video_src.startswith("/"):
-                                video_src = f"https://www.eeinstagram.com{video_src}"
-                            async with session.get(video_src, timeout=aiohttp.ClientTimeout(total=45)) as vresp:
-                                if vresp.status == 200:
-                                    ok = await self._save_stream(vresp, output_path, result)
-                                    if ok:
-                                        logger.info(f"Downloaded Instagram video via eeinstagram: {output_path.name}, size={result.filesize}")
-                                        return result
+                    # Extract video URL
+                    og_video = re.search(
+                        r'property=[\"\']og:video(?::secure_url)?[\"\']\s+content=[\"\']([^\"\']+)[\"\']',
+                        html_text,
+                    )
+                    video_url = None
+                    if og_video:
+                        video_url = og_video.group(1).replace("&amp;", "&")
+                    else:
+                        vids = re.findall(r'https://scontent[^\s\"\'<>\\)]+\.mp4[^\s\"\'<>\\)]*', html_text)
+                        if vids:
+                            video_url = vids[0].replace("&amp;", "&").replace(r"\/", "/")
+
+                    title_m = re.search(r'property=[\"\']og:title[\"\']\s+content=[\"\']([^\"\']+)[\"\']', html_text)
+                    if title_m:
+                        result.title = title_m.group(1)
+
+                    if video_url:
+                        output_path = user_dir / f"ig_{hash(url) & 0xFFFFFFFF}.mp4"
+                        async with session.get(video_url, timeout=aiohttp.ClientTimeout(total=35)) as vresp:
+                            if vresp.status == 200:
+                                ok = await self._save_stream(vresp, output_path, result)
+                                if ok:
+                                    result.media_type = "video"
+                                    logger.info(f"Downloaded Instagram video via Meta crawler: {output_path.name}, size={result.filesize}")
+                                    return result
         except Exception as e:
-            logger.info(f"eeinstagram failed for {url}: {e}")
+            logger.debug(f"Meta crawler extraction failed for {url}: {e}")
+
+        return result
+
+    async def _download_with_instaloader(self, url: str, user_id: int) -> DownloadResult:
+        """Download Instagram video via Instaloader Python library."""
+        import aiohttp
+
+        result = DownloadResult()
+        m = re.search(r"/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url)
+        if not m:
+            return result
+        shortcode = m.group(1)
+        user_dir = file_manager.create_user_temp_dir(user_id)
+
+        def _fetch():
+            import instaloader
+            L = instaloader.Instaloader(
+                download_pictures=False,
+                download_videos=False,
+                download_video_thumbnails=False,
+                download_geotags=False,
+                download_comments=False,
+                save_metadata=False,
+            )
+            post = instaloader.Post.from_shortcode(L.context, shortcode)
+            return {
+                "is_video": post.is_video,
+                "video_url": post.video_url if post.is_video else None,
+                "title": post.title or post.caption or "",
+            }
+
+        try:
+            info = await asyncio.to_thread(_fetch)
+            if info.get("is_video") and info.get("video_url"):
+                video_url = info["video_url"]
+                output_path = user_dir / f"ig_{shortcode}.mp4"
+                headers = {"User-Agent": "Mozilla/5.0"}
+                async with aiohttp.ClientSession(headers=headers) as session:
+                    async with session.get(video_url, timeout=aiohttp.ClientTimeout(total=35)) as resp:
+                        if resp.status == 200:
+                            ok = await self._save_stream(resp, output_path, result)
+                            if ok:
+                                result.media_type = "video"
+                                result.title = info.get("title", "")
+                                logger.info(f"Downloaded Instagram video via Instaloader: {output_path.name}")
+                                return result
+        except Exception as e:
+            logger.debug(f"Instaloader failed for {shortcode}: {e}")
 
         return result
 
@@ -400,6 +478,9 @@ class InstagramDownloader:
 
     async def _download_post_photos(self, url: str, user_id: int) -> DownloadResult:
         """Download photos from an Instagram post (single or carousel)."""
+        if "/reel/" in url or "/reels/" in url or "/tv/" in url:
+            return DownloadResult(error="Not a photo post")
+
         import aiohttp
         import urllib.parse
 
