@@ -345,6 +345,64 @@ class YouTubeAudioDownloader:
             result.error = str(e)
             return result
 
+    async def download_video(self, youtube_url: str, user_id: int) -> Optional[Path]:
+        """Download YouTube video (<= 720p, <= 50MB) via pytubefix with yt_dlp fallback."""
+        user_dir = file_manager.create_user_temp_dir(user_id)
+
+        # 1. Try pytubefix progressive MP4 (fast, bypasses 403)
+        try:
+            from pytubefix import YouTube
+
+            def _fetch_ptf():
+                for client in ("WEB", "ANDROID", "IOS"):
+                    try:
+                        yt = YouTube(youtube_url, client=client)
+                        stream = (
+                            yt.streams.filter(progressive=True, file_extension="mp4")
+                            .order_by("resolution")
+                            .desc()
+                            .first()
+                        )
+                        if stream and (not stream.filesize or stream.filesize <= 50 * 1024 * 1024):
+                            return Path(stream.download(output_path=str(user_dir), filename_prefix="vid_"))
+                    except Exception:
+                        continue
+                return None
+
+            ptf_path = await asyncio.to_thread(_fetch_ptf)
+            if ptf_path and ptf_path.exists() and ptf_path.stat().st_size > 0:
+                return ptf_path
+        except Exception as e:
+            logger.warning(f"pytubefix video failed for {youtube_url}: {e}")
+
+        # 2. Fallback: yt_dlp Python API
+        try:
+            import yt_dlp
+            from bot.services.audio_extractor import _get_ffmpeg
+
+            output_tpl = str(user_dir / "%(id)s.%(ext)s")
+            ffmpeg_bin = _get_ffmpeg()
+            ydl_opts = {
+                "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
+                "merge_output_format": "mp4",
+                "outtmpl": output_tpl,
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "max_filesize": 50 * 1024 * 1024,
+            }
+            if ffmpeg_bin and ffmpeg_bin != "ffmpeg":
+                ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_bin).parent)
+
+            await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(ydl_opts).extract_info(youtube_url, download=True))
+            for f in user_dir.iterdir():
+                if f.suffix in (".mp4", ".mkv", ".webm") and f.is_file() and f.stat().st_size > 0:
+                    return f
+        except Exception as e:
+            logger.warning(f"yt_dlp video fallback failed for {youtube_url}: {e}")
+
+        return None
+
     @staticmethod
     def _format_duration(seconds: int) -> str:
         """Format seconds into M:SS format."""

@@ -284,28 +284,7 @@ async def on_download_video_music(callback: CallbackQuery) -> None:
 
     try:
         yt_url = track.url or f"https://www.youtube.com/watch?v={track.id}"
-        user_dir = file_manager.create_user_temp_dir(telegram_id)
-        output_tpl = str(user_dir / "%(id)s.%(ext)s")
-
-        cmd = [
-            "yt-dlp", "--no-warnings", "--no-playlist",
-            "-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
-            "--merge-output-format", "mp4",
-            "--output", output_tpl, "--no-simulate",
-            yt_url,
-        ]
-
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        await asyncio.wait_for(proc.communicate(), timeout=120)
-
-        # Find video
-        video_path = None
-        for f in user_dir.iterdir():
-            if f.suffix in (".mp4", ".mkv", ".webm"):
-                video_path = f
-                break
+        video_path = await youtube_downloader.download_video(yt_url, telegram_id)
 
         if not video_path or not video_path.exists():
             await status_msg.edit_text("❌")
