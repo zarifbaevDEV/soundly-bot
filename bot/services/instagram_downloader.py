@@ -515,22 +515,19 @@ class InstagramDownloader:
         user_dir = file_manager.create_user_temp_dir(user_id)
         image_urls = []
 
-        # 1. Primary: yt-dlp metadata extraction (extracts 100% full uncropped 9:16 / original resolution)
+        # 1. Primary: yt-dlp InstagramIE metadata extraction (extracts 100% full uncropped 9:16 / original resolution)
         try:
             import yt_dlp
+            from yt_dlp.extractor.instagram import InstagramIE
 
             def _fetch_ytdlp_photos():
-                ydl_opts = {
-                    "quiet": True,
-                    "no_warnings": True,
-                    "skip_download": True,
-                }
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    return ydl.extract_info(url, download=False)
+                ydl = yt_dlp.YoutubeDL({"quiet": True})
+                ie = InstagramIE(ydl)
+                return ie._real_extract(url)
 
             info = await asyncio.to_thread(_fetch_ytdlp_photos)
             if info:
-                # If this post is a video, don't treat it as a photo post
+                # If this post is a single video, don't treat it as a photo post
                 if info.get("_type") != "playlist" and (
                     info.get("ext") in ("mp4", "mov", "webm")
                     or info.get("vcodec") not in (None, "none")
@@ -552,8 +549,9 @@ class InstagramDownloader:
                     ]
                     target_thumbs = uncropped if uncropped else thumbs
                     if target_thumbs:
-                        best = max(target_thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
-                        u = best.get("url")
+                        # Last candidate is highest resolution uncropped original (e.g. 3024x4032)
+                        best_candidate = target_thumbs[-1]
+                        u = best_candidate.get("url")
                         if u and u not in image_urls:
                             image_urls.append(u)
                     elif entry.get("url"):
