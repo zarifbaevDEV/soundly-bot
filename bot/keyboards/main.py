@@ -6,10 +6,10 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 def get_action_keyboard(lang: str, instagram_url: str) -> InlineKeyboardMarkup:
     """Create action selection inline keyboard after link is received."""
     if lang == "ru":
-        video_text = "📥 Скачать (Видео / Фото)"
+        video_text = "🎬 Скачать видео"
         music_text = "🎵 Найти музыку"
     else:
-        video_text = "📥 Yuklab olish (Video / Rasm)"
+        video_text = "🎬 Videoni yuklab olish"
         music_text = "🎵 Musiqani topish"
 
     # Encode URL hash into callback data to link action to URL

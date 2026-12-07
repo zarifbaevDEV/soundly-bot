@@ -87,54 +87,22 @@ class InstagramDownloader:
             result.error = "link_unavailable"
             return result
 
-        # 1. For Reels/Videos: go straight to yt-dlp (1 clean request, avoids triggering 429)
-        if "/reel/" in resolved_url or "/reels/" in resolved_url or "/tv/" in resolved_url:
+        # 1. Try yt-dlp (1 clean request, avoids triggering 429)
+        try:
+            result = await self._download_with_ytdlp(resolved_url, user_id)
+            if result.success:
+                return result
+        except Exception as e:
+            logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
+
+        # 2. Only try Instaloader if yt-dlp did NOT get 429 rate-limited
+        if not (result.error and "429" in result.error):
             try:
-                result = await self._download_with_ytdlp(resolved_url, user_id)
-                if result.success:
-                    return result
+                il_result = await self._download_with_instaloader(resolved_url, user_id)
+                if il_result.success:
+                    return il_result
             except Exception as e:
-                logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
-
-            # Only try Instaloader if yt-dlp did NOT get 429 rate-limited
-            if not (result.error and "429" in result.error):
-                try:
-                    il_result = await self._download_with_instaloader(resolved_url, user_id)
-                    if il_result.success:
-                        return il_result
-                except Exception as e:
-                    logger.debug(f"Instaloader failed for {resolved_url}: {e}")
-
-        else:
-            # Post (/p/): single photo, carousel album, or video post
-            is_video_post = False
-            try:
-                photo_result = await self._download_post_photos(resolved_url, user_id)
-                if photo_result.success:
-                    return photo_result
-                if photo_result.error and "video" in photo_result.error.lower():
-                    is_video_post = True
-                if photo_result.error and "429" in photo_result.error:
-                    result.error = photo_result.error
-            except Exception as e:
-                logger.debug(f"Photo post download skipped: {e}")
-
-            # Try yt-dlp for video posts (or if photo extraction didn't get 429)
-            if is_video_post or not (result.error and "429" in result.error):
-                try:
-                    result = await self._download_with_ytdlp(resolved_url, user_id)
-                    if result.success:
-                        return result
-                except Exception as e:
-                    logger.warning(f"yt-dlp download failed for {resolved_url}: {e}")
-
-            if not (result.error and "429" in result.error):
-                try:
-                    il_result = await self._download_with_instaloader(resolved_url, user_id)
-                    if il_result.success:
-                        return il_result
-                except Exception as e:
-                    logger.debug(f"Instaloader failed for {resolved_url}: {e}")
+                logger.debug(f"Instaloader failed for {resolved_url}: {e}")
 
         # Fallback: Try RapidAPI if configured
         if self._rapidapi_key:
@@ -263,31 +231,13 @@ class InstagramDownloader:
                 key=lambda x: x.stat().st_size,
                 reverse=True,
             )
-            photo_files = sorted(
-                [f for f in user_dir.iterdir() if f.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") and f.is_file() and f.stat().st_size > 1024],
-                key=lambda x: x.name,
-            )
 
-            if video_files:
-                downloaded_file = video_files[0]
-                result.media_type = "video"
-            elif photo_files:
-                if len(photo_files) > 1:
-                    result.success = True
-                    result.media_type = "album"
-                    result.media_files = photo_files
-                    result.file_path = photo_files[0]
-                    result.title = info.get("title", "")
-                    result.artist = info.get("uploader") or info.get("channel")
-                    result.filesize = sum(p.stat().st_size for p in photo_files)
-                    logger.info(f"Downloaded Instagram album ({len(photo_files)} photos) via yt-dlp")
-                    return result
-                else:
-                    downloaded_file = photo_files[0]
-                    result.media_type = "photo"
-            else:
-                result.error = "Downloaded file not found."
+            if not video_files:
+                result.error = "Downloaded video file not found."
                 return result
+
+            downloaded_file = video_files[0]
+            result.media_type = "video"
 
             file_size = file_manager.get_file_size(downloaded_file)
             if file_size > config.file_limit.max_video_size_bytes:

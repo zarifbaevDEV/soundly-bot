@@ -123,12 +123,6 @@ async def on_find_music(callback: CallbackQuery) -> None:
             await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message=dl.error)
             return
 
-        # Check if downloaded media is a photo post without audio
-        if dl.media_type in ("photo", "album") and not (dl.track or dl.artist):
-            await callback.message.edit_text(t("no_audio_in_video", lang))
-            await RequestRepository.update_status(request.id, ProcessingStatus.FAILED, error_message="No audio in post")
-            return
-
         from bot.services.music_recognition import RecognitionResult
         recognition: RecognitionResult | None = None
 

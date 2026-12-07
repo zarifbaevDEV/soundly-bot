@@ -66,27 +66,16 @@ async def on_download_video(callback: CallbackQuery) -> None:
             )
             return
 
-        # Send media immediately — support video, single photo, or carousel album
+        # Send video immediately
         sender = TelegramSender(callback.bot)
-        if result.media_type == "album" and result.media_files:
-            sent = await sender.send_media_group(
-                chat_id=telegram_id,
-                media_paths=result.media_files,
-            )
-        elif result.media_type == "photo" and result.file_path:
-            sent = await sender.send_photo(
-                chat_id=telegram_id,
-                photo_path=result.file_path,
-            )
-        else:
-            sent = await sender.send_video(
-                chat_id=telegram_id,
-                video_path=result.file_path,
-                thumbnail_path=result.thumbnail_path,
-                width=result.width,
-                height=result.height,
-                duration=result.duration,
-            )
+        sent = await sender.send_video(
+            chat_id=telegram_id,
+            video_path=result.file_path,
+            thumbnail_path=result.thumbnail_path,
+            width=result.width,
+            height=result.height,
+            duration=result.duration,
+        )
 
         if sent:
             await callback.message.delete()
