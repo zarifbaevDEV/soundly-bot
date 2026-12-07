@@ -16,6 +16,52 @@ from bot.keyboards.language import get_language_keyboard
 logger = logging.getLogger(__name__)
 router = Router(name="start")
 
+_runtime_admin_ids: set[int] = set()
+
+
+def _get_admin_ids() -> set[int]:
+    """Return configured ADMIN_IDs from env plus any runtime-enabled admin IDs."""
+    ids = set(_runtime_admin_ids)
+    raw = os.getenv("ADMIN_ID", "").strip()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.add(int(part))
+    return ids
+
+
+async def _notify_admin_new_user(message: Message) -> None:
+    """Notify admin(s) when a brand-new user starts the bot."""
+    if not message.from_user or not message.bot:
+        return
+    admin_ids = _get_admin_ids()
+    if not admin_ids:
+        return
+
+    u = message.from_user
+    name = html.escape(u.full_name or "Nomsiz")
+    uname = f"@{html.escape(u.username)}" if u.username else "yo'q"
+    try:
+        stats = await UserRepository.get_stats_summary(limit=1)
+        total = stats["total_users"]
+    except Exception:
+        total = "?"
+
+    text = (
+        "🆕 <b>Yangi foydalanuvchi kirdi!</b>\n\n"
+        f"👤 Ism: <a href=\"tg://user?id={u.id}\">{name}</a>\n"
+        f"🔗 Username: {uname}\n"
+        f"🆔 ID: <code>{u.id}</code>\n"
+        f"👥 Jami foydalanuvchilar: <b>{total}</b>"
+    )
+    for aid in admin_ids:
+        if aid == u.id:
+            continue
+        try:
+            await message.bot.send_message(aid, text, parse_mode="HTML")
+        except Exception as e:
+            logger.debug(f"Failed to notify admin {aid}: {e}")
+
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
@@ -24,11 +70,14 @@ async def cmd_start(message: Message) -> None:
         return
 
     telegram_id = message.from_user.id
+    existing_user = await UserRepository.get_by_telegram_id(telegram_id)
     await UserRepository.get_or_create(
         telegram_id,
         username=message.from_user.username,
         full_name=message.from_user.full_name,
     )
+    if existing_user is None:
+        await _notify_admin_new_user(message)
 
     existing_lang = await UserRepository.get_language(telegram_id)
 
@@ -154,5 +203,24 @@ async def cmd_db(message: Message) -> None:
     await message.answer_document(
         document=FSInputFile(str(db_path)),
         caption="🗄 <b>bot.db</b> (SQLite3 bazasi)",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("notify"))
+async def cmd_notify(message: Message) -> None:
+    """Enable instant new-user notifications for this admin chat."""
+    if not message.from_user:
+        return
+    if not _is_admin(message.from_user.id):
+        return
+
+    _runtime_admin_ids.add(message.from_user.id)
+    await message.answer(
+        "🔔 <b>Yangi foydalanuvchi xabarnomalari yoqildi!</b>\n\n"
+        "Endi botga yangi odam kirsa, sizga darhol ismi va <code>@username</code> i yuboriladi.\n\n"
+        f"💡 Doimiy ishlashi uchun Railway Variables ga:\n"
+        f"<code>ADMIN_ID={message.from_user.id}</code>\n"
+        "qilib qo'shib qo'yishingiz mumkin.",
         parse_mode="HTML",
     )
