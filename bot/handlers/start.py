@@ -200,8 +200,16 @@ async def cmd_db(message: Message) -> None:
         await message.answer(f"ℹ️ Hozircha SQLite fayli topilmadi (DATABASE_URL: {config.db.url.split('@')[-1]}).")
         return
 
+    try:
+        from sqlalchemy import text
+        from bot.database.database import engine
+        async with engine.begin() as conn:
+            await conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE);"))
+    except Exception:
+        pass
+
     await message.answer_document(
-        document=FSInputFile(str(db_path)),
+        document=FSInputFile(str(db_path), filename="bot.db"),
         caption="🗄 <b>bot.db</b> (SQLite3 bazasi)",
         parse_mode="HTML",
     )
