@@ -62,8 +62,12 @@ async def do_song_search(message: Message, telegram_id: int, query: str, lang: s
         session_id = _create_session(result.tracks)
         tracks = result.tracks
 
-        # Format like @songfastbot
-        text = f"🎵 {html.escape(tracks[0].artist)} — {html.escape(tracks[0].title)}\n"
+        # Format clean header + numbered track list
+        header_artist = tracks[0].artist
+        if header_artist and header_artist != "Unknown":
+            text = f"🎵 <b>{html.escape(header_artist)}</b> — {html.escape(tracks[0].title)}\n"
+        else:
+            text = f"🎵 <b>{html.escape(query)}</b>\n"
         for i, tr in enumerate(tracks, 1):
             text += f"\n<b>{i}. {html.escape(tr.title)}</b>  {tr.duration_formatted}"
 

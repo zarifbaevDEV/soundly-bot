@@ -56,76 +56,66 @@ class YouTubeAudioDownloader:
         return tracks
 
     async def _search_source(self, search_expr: str, max_results: int) -> List[YouTubeTrack]:
-        """Run yt-dlp flat-playlist search for a given search expression."""
-        cmd = [
-            "yt-dlp",
-            "--dump-json",
-            "--no-download",
-            "--no-warnings",
-            "--flat-playlist",
-            search_expr,
-        ]
+        """Run fast in-process yt-dlp flat-playlist search."""
+        import yt_dlp
+
+        def _extract():
+            ydl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "extract_flat": "in_playlist",
+                "skip_download": True,
+                "ignoreerrors": True,
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                return ydl.extract_info(search_expr, download=False)
 
         try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=25)
-
-            if process.returncode != 0:
-                logger.warning(f"yt-dlp search failed ({search_expr}): {stderr.decode('utf-8', errors='replace')[:200]}")
+            info = await asyncio.wait_for(asyncio.to_thread(_extract), timeout=15)
+            if not info:
                 return []
 
+            entries = info.get("entries") or []
             tracks = []
             long_tracks = []
             seen_ids = set()
-            for line in stdout.decode("utf-8", errors="replace").strip().split("\n"):
-                line = line.strip()
-                if not line:
+
+            for data in entries:
+                if not data or not isinstance(data, dict):
                     continue
-                try:
-                    data = json.loads(line)
-
-                    # Skip channels/playlists/tabs and live streams
-                    if data.get("_type") == "playlist" or data.get("ie_key") == "YoutubeTab":
-                        continue
-                    if data.get("is_live") or data.get("live_status") in ("is_live", "is_upcoming"):
-                        continue
-
-                    track_id = str(data.get("id") or "")
-                    if not track_id or track_id in seen_ids:
-                        continue
-                    seen_ids.add(track_id)
-
-                    raw_duration = data.get("duration")
-                    duration = int(raw_duration) if raw_duration is not None else 0
-
-                    # Skip very short clips (< 15s Shorts) or 0-duration streams
-                    if duration <= 0 or duration < 15:
-                        continue
-
-                    track_url = data.get("webpage_url") or data.get("url") or f"https://www.youtube.com/watch?v={track_id}"
-                    track = YouTubeTrack(
-                        id=track_id,
-                        title=data.get("title") or "Unknown",
-                        artist=data.get("uploader") or data.get("channel") or "Unknown",
-                        duration_seconds=duration,
-                        duration_formatted=self._format_duration(duration) if duration > 0 else "?:??",
-                        url=track_url,
-                        thumbnail_url=data.get("thumbnail", ""),
-                    )
-                    # Prefer normal-length tracks (<= 20 min) so Telegram 50MB limit isn't exceeded
-                    if duration > 1200:
-                        long_tracks.append(track)
-                    else:
-                        tracks.append(track)
-                        if len(tracks) >= max_results:
-                            break
-                except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
-                    logger.debug(f"Failed to parse yt-dlp result: {e}")
+                if data.get("_type") == "playlist" or data.get("ie_key") == "YoutubeTab":
                     continue
+                if data.get("is_live") or data.get("live_status") in ("is_live", "is_upcoming"):
+                    continue
+
+                track_id = str(data.get("id") or "")
+                if not track_id or track_id in seen_ids:
+                    continue
+                seen_ids.add(track_id)
+
+                raw_duration = data.get("duration")
+                duration = int(raw_duration) if raw_duration is not None else 0
+
+                # Skip very short clips (< 15s Shorts) or 0-duration streams
+                if duration <= 0 or duration < 15:
+                    continue
+
+                track_url = data.get("webpage_url") or data.get("url") or f"https://www.youtube.com/watch?v={track_id}"
+                track = YouTubeTrack(
+                    id=track_id,
+                    title=data.get("title") or "Unknown",
+                    artist=data.get("uploader") or data.get("channel") or "Unknown",
+                    duration_seconds=duration,
+                    duration_formatted=self._format_duration(duration) if duration > 0 else "?:??",
+                    url=track_url,
+                    thumbnail_url=data.get("thumbnail", ""),
+                )
+                if duration > 1200:
+                    long_tracks.append(track)
+                else:
+                    tracks.append(track)
+                    if len(tracks) >= max_results:
+                        break
 
             if len(tracks) < max_results and long_tracks:
                 tracks.extend(long_tracks[: max_results - len(tracks)])
@@ -189,7 +179,7 @@ class YouTubeAudioDownloader:
 
         def _fetch():
             last_err = None
-            for client in ("ANDROID", "IOS", "WEB"):
+            for client in ("ANDROID", "IOS"):
                 try:
                     yt = YouTube(youtube_url, client=client)
                     stream = (
@@ -209,7 +199,7 @@ class YouTubeAudioDownloader:
 
         try:
             raw_path, title, author, duration = await asyncio.wait_for(
-                asyncio.to_thread(_fetch), timeout=18
+                asyncio.to_thread(_fetch), timeout=7
             )
             if not raw_path.exists() or raw_path.stat().st_size == 0:
                 result.error = "pytubefix produced empty file"
@@ -279,17 +269,12 @@ class YouTubeAudioDownloader:
         ffmpeg_bin = _get_ffmpeg()
 
         ydl_opts = {
-            "format": "bestaudio/best",
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
             "outtmpl": output_template,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
             "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv"]}},
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }],
         }
         if ffmpeg_bin and ffmpeg_bin != "ffmpeg":
             ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_bin).parent)
@@ -299,7 +284,7 @@ class YouTubeAudioDownloader:
                 return ydl.extract_info(url_or_search, download=True)
 
         try:
-            info = await asyncio.wait_for(asyncio.to_thread(_do), timeout=30)
+            info = await asyncio.wait_for(asyncio.to_thread(_do), timeout=25)
             if not info:
                 result.error = "No info extracted."
                 return result
@@ -307,25 +292,41 @@ class YouTubeAudioDownloader:
                 info = info["entries"][0]
 
             video_id = info.get("id", "audio")
-            mp3_path = user_dir / f"yt_{video_id}.mp3"
-            if not mp3_path.exists():
+            downloaded_path = None
+            for f in user_dir.iterdir():
+                if f.is_file() and f.name.startswith(f"yt_{video_id}") and f.stat().st_size > 1024:
+                    downloaded_path = f
+                    break
+            if not downloaded_path:
                 for f in user_dir.iterdir():
-                    if f.suffix in (".mp3", ".m4a", ".ogg", ".opus") and f.is_file():
-                        mp3_path = f
+                    if f.suffix.lower() in (".mp3", ".m4a", ".mp4", ".webm", ".opus", ".ogg") and f.is_file() and f.stat().st_size > 1024:
+                        downloaded_path = f
                         break
 
-            if not mp3_path.exists():
+            if not downloaded_path or not downloaded_path.exists():
                 result.error = "Downloaded audio file not found."
                 return result
 
-            file_size = mp3_path.stat().st_size
+            # Native .m4a/.mp3 sent directly (zero re-encoding delay); only convert .webm/.opus/.ogg
+            final_path = downloaded_path
+            if downloaded_path.suffix.lower() == ".mp4":
+                m4a_path = downloaded_path.with_suffix(".m4a")
+                downloaded_path.rename(m4a_path)
+                final_path = m4a_path
+            elif downloaded_path.suffix.lower() not in (".mp3", ".m4a"):
+                mp3_path = downloaded_path.with_suffix(".mp3")
+                if await self._convert_to_mp3(downloaded_path, mp3_path):
+                    await file_manager.cleanup_file(downloaded_path)
+                    final_path = mp3_path
+
+            file_size = final_path.stat().st_size
             if file_size > 50 * 1024 * 1024:
                 result.error = "Audio file too large for Telegram."
-                await file_manager.cleanup_file(mp3_path)
+                await file_manager.cleanup_file(final_path)
                 return result
 
             result.success = True
-            result.file_path = mp3_path
+            result.file_path = final_path
             result.title = info.get("title", "Unknown")
             result.artist = info.get("uploader", info.get("channel", "Unknown"))
             result.duration = int(info.get("duration") or 0)
