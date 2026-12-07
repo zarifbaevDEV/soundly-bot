@@ -60,7 +60,11 @@ async def handle_text_message(message: Message) -> None:
         )
         return
 
-    await UserRepository.update_activity(telegram_id)
+    await UserRepository.update_activity(
+        telegram_id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
 
     # Instagram URL?
     url = extract_instagram_url(text)

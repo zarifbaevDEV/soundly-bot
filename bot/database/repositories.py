@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.database.database import get_session
@@ -17,8 +17,12 @@ class UserRepository:
     """Repository for User operations."""
 
     @staticmethod
-    async def get_or_create(telegram_id: int) -> User:
-        """Get existing user or create a new one."""
+    async def get_or_create(
+        telegram_id: int,
+        username: Optional[str] = None,
+        full_name: Optional[str] = None,
+    ) -> User:
+        """Get existing user or create a new one, updating profile info."""
         async with get_session() as session:
             result = await session.execute(
                 select(User).where(User.telegram_id == telegram_id)
@@ -26,12 +30,20 @@ class UserRepository:
             user = result.scalar_one_or_none()
 
             if user is None:
-                user = User(telegram_id=telegram_id)
+                user = User(
+                    telegram_id=telegram_id,
+                    username=username,
+                    full_name=full_name,
+                )
                 session.add(user)
                 await session.flush()
-                logger.info(f"New user created: {telegram_id}")
+                logger.info(f"New user created: {telegram_id} ({full_name or username or 'no name'})")
             else:
                 user.last_activity = datetime.now(timezone.utc)
+                if username is not None:
+                    user.username = username
+                if full_name is not None:
+                    user.full_name = full_name
 
             return user
 
@@ -64,14 +76,59 @@ class UserRepository:
             )
 
     @staticmethod
-    async def update_activity(telegram_id: int) -> None:
-        """Update user's last activity timestamp."""
+    async def update_activity(
+        telegram_id: int,
+        username: Optional[str] = None,
+        full_name: Optional[str] = None,
+    ) -> None:
+        """Update user's last activity timestamp and profile info."""
         async with get_session() as session:
+            values: dict = {"last_activity": datetime.now(timezone.utc)}
+            if username is not None:
+                values["username"] = username
+            if full_name is not None:
+                values["full_name"] = full_name
             await session.execute(
                 update(User)
                 .where(User.telegram_id == telegram_id)
-                .values(last_activity=datetime.now(timezone.utc))
+                .values(**values)
             )
+
+    @staticmethod
+    async def get_stats_summary(limit: int = 30) -> dict:
+        """Get total users, active today, request counts, and recent users."""
+        async with get_session() as session:
+            total_users = (await session.execute(select(func.count(User.id)))).scalar() or 0
+            total_requests = (await session.execute(select(func.count(Request.id)))).scalar() or 0
+            total_music = (await session.execute(select(func.count(MusicHistory.id)))).scalar() or 0
+
+            today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            active_today = (
+                await session.execute(
+                    select(func.count(User.id)).where(User.last_activity >= today_start)
+                )
+            ).scalar() or 0
+
+            req_counts_sub = (
+                select(Request.user_id, func.count(Request.id).label("req_count"))
+                .group_by(Request.user_id)
+                .subquery()
+            )
+            stmt = (
+                select(User, func.coalesce(req_counts_sub.c.req_count, 0))
+                .outerjoin(req_counts_sub, User.id == req_counts_sub.c.user_id)
+                .order_by(User.last_activity.desc())
+                .limit(limit)
+            )
+            rows = (await session.execute(stmt)).all()
+
+            return {
+                "total_users": total_users,
+                "active_today": active_today,
+                "total_requests": total_requests,
+                "total_music": total_music,
+                "users": rows,
+            }
 
 
 class RequestRepository:

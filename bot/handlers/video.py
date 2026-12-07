@@ -36,7 +36,11 @@ async def on_download_video(callback: CallbackQuery) -> None:
     lang = await UserRepository.get_language(telegram_id) or "uz"
     await callback.answer()
 
-    user = await UserRepository.get_or_create(telegram_id)
+    user = await UserRepository.get_or_create(
+        telegram_id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
     request = await RequestRepository.create(
         user_id=user.id, instagram_url=url, request_type=RequestType.VIDEO,
     )

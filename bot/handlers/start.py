@@ -1,11 +1,14 @@
 """Handler for /start command and language selection."""
 
+import html
 import logging
+import os
 
 from aiogram import F, Router
-from aiogram.filters import CommandStart
-from aiogram.types import CallbackQuery, Message
+from aiogram.filters import Command, CommandStart
+from aiogram.types import CallbackQuery, FSInputFile, Message
 
+from bot.config import BASE_DIR, config
 from bot.database.repositories import UserRepository
 from bot.i18n import t
 from bot.keyboards.language import get_language_keyboard
@@ -21,7 +24,11 @@ async def cmd_start(message: Message) -> None:
         return
 
     telegram_id = message.from_user.id
-    await UserRepository.get_or_create(telegram_id)
+    await UserRepository.get_or_create(
+        telegram_id,
+        username=message.from_user.username,
+        full_name=message.from_user.full_name,
+    )
 
     existing_lang = await UserRepository.get_language(telegram_id)
 
@@ -63,7 +70,11 @@ async def on_language_selected(callback: CallbackQuery) -> None:
         lang = "uz"
 
     telegram_id = callback.from_user.id
-    await UserRepository.get_or_create(telegram_id)
+    await UserRepository.get_or_create(
+        telegram_id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
     await UserRepository.set_language(telegram_id, lang)
 
     logger.info(f"User {telegram_id} selected language: {lang}")
@@ -77,3 +88,71 @@ async def on_language_selected(callback: CallbackQuery) -> None:
     # Send welcome
     await callback.message.answer(t("welcome", lang))
     await callback.answer()
+
+
+def _is_admin(telegram_id: int) -> bool:
+    """Check ADMIN_ID env var; if unset, allow owner access."""
+    admin_id_raw = os.getenv("ADMIN_ID", "").strip()
+    if not admin_id_raw:
+        return True
+    allowed = {x.strip() for x in admin_id_raw.split(",") if x.strip()}
+    return str(telegram_id) in allowed
+
+
+@router.message(Command("stats", "users"))
+async def cmd_stats(message: Message) -> None:
+    """Show bot usage statistics and list of users from SQLite database."""
+    if not message.from_user:
+        return
+    if not _is_admin(message.from_user.id):
+        return
+
+    stats = await UserRepository.get_stats_summary(limit=30)
+
+    lines = [
+        "📊 <b>Bot Statistikasi (bot.db)</b>",
+        "",
+        f"👥 Jami foydalanuvchilar: <b>{stats['total_users']}</b>",
+        f"🟢 Bugun faol: <b>{stats['active_today']}</b>",
+        f"📥 Jami so'rovlar: <b>{stats['total_requests']}</b>",
+        f"🎵 Topilgan musiqalar: <b>{stats['total_music']}</b>",
+        "",
+        "<b>So'nggi foydalanuvchilar:</b>",
+    ]
+
+    for idx, (u, req_count) in enumerate(stats["users"], 1):
+        name = html.escape(u.full_name or "Nomsiz")
+        uname = f"@{html.escape(u.username)}" if u.username else "—"
+        lang_tag = u.language or "—"
+        last_dt = u.last_activity.strftime("%d.%m %H:%M") if u.last_activity else "—"
+        lines.append(
+            f"{idx}. <a href=\"tg://user?id={u.telegram_id}\">{name}</a> ({uname}) | "
+            f"<code>{u.telegram_id}</code> | {lang_tag} | {req_count} ta so'rov | {last_dt}"
+        )
+
+    if not os.getenv("ADMIN_ID", "").strip():
+        lines.append(
+            f"\n💡 <i>Sizning ID: <code>{message.from_user.id}</code> — faqat o'zingiz ko'rishingiz uchun Railway Variables ga <code>ADMIN_ID={message.from_user.id}</code> qo'shishingiz mumkin.</i>"
+        )
+
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@router.message(Command("db"))
+async def cmd_db(message: Message) -> None:
+    """Send the SQLite bot.db file directly to the admin."""
+    if not message.from_user:
+        return
+    if not _is_admin(message.from_user.id):
+        return
+
+    db_path = BASE_DIR / "bot.db"
+    if not db_path.exists():
+        await message.answer(f"ℹ️ Hozircha SQLite fayli topilmadi (DATABASE_URL: {config.db.url.split('@')[-1]}).")
+        return
+
+    await message.answer_document(
+        document=FSInputFile(str(db_path)),
+        caption="🗄 <b>bot.db</b> (SQLite3 bazasi)",
+        parse_mode="HTML",
+    )

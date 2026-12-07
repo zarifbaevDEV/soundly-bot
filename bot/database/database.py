@@ -37,9 +37,20 @@ async_session = async_sessionmaker(
 
 
 async def init_db() -> None:
-    """Create all database tables."""
+    """Create all database tables and ensure lightweight column migrations."""
+    from sqlalchemy import text
+
     async with engine.begin() as conn:
+        if "sqlite" in config.db.url:
+            await conn.execute(text("PRAGMA journal_mode=WAL;"))
+            await conn.execute(text("PRAGMA synchronous=NORMAL;"))
         await conn.run_sync(Base.metadata.create_all)
+        # Lightweight column migration for existing SQLite/Postgres databases
+        for col_name in ("username", "full_name"):
+            try:
+                await conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} VARCHAR(255)"))
+            except Exception:
+                pass
     logger.info("Database tables created successfully.")
 
 
