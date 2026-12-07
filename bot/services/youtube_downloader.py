@@ -41,16 +41,16 @@ class YouTubeAudioDownloader:
 
     async def search_tracks(self, query: str, max_results: int = 5) -> List[YouTubeTrack]:
         """Fast YouTube search for tracks matching the query."""
-        fetch_count = max_results + 1
+        fetch_count = max_results + 3
         tracks = await self._search_source(f"ytsearch{fetch_count}:{query}", max_results)
 
         if not tracks and "audio" not in query.lower():
             logger.info(f"Trying broader YouTube search for '{query} audio'...")
-            tracks = await self._search_source(f"ytsearch{max_results + 1}:{query} audio", max_results)
+            tracks = await self._search_source(f"ytsearch{fetch_count}:{query} audio", max_results)
 
         if not tracks:
             logger.info(f"YouTube returned 0 tracks for '{query}', trying SoundCloud fallback...")
-            tracks = await self._search_source(f"scsearch{max_results + 1}:{query}", max_results)
+            tracks = await self._search_source(f"scsearch{fetch_count}:{query}", max_results)
 
         logger.info(f"Music search '{query}': found {len(tracks)} tracks")
         return tracks
@@ -88,8 +88,10 @@ class YouTubeAudioDownloader:
                 try:
                     data = json.loads(line)
 
-                    # Skip channels/playlists/tabs
+                    # Skip channels/playlists/tabs and live streams
                     if data.get("_type") == "playlist" or data.get("ie_key") == "YoutubeTab":
+                        continue
+                    if data.get("is_live") or data.get("live_status") in ("is_live", "is_upcoming"):
                         continue
 
                     track_id = str(data.get("id") or "")
@@ -100,8 +102,8 @@ class YouTubeAudioDownloader:
                     raw_duration = data.get("duration")
                     duration = int(raw_duration) if raw_duration is not None else 0
 
-                    # Skip very short clips (< 15s Shorts) only when duration is known
-                    if 0 < duration < 15:
+                    # Skip very short clips (< 15s Shorts) or 0-duration streams
+                    if duration <= 0 or duration < 15:
                         continue
 
                     track_url = data.get("webpage_url") or data.get("url") or f"https://www.youtube.com/watch?v={track_id}"
@@ -162,17 +164,22 @@ class YouTubeAudioDownloader:
         if res.success:
             return res
 
-        # 3. If YouTube failed (e.g. bot check on datacenter IP) and we have a query, try SoundCloud
+        # 3. If YouTube failed (e.g. bot check / region block) and we have a query, try SoundCloud & alternative YouTube upload
         if fallback_query and ("youtube.com" in youtube_url or "youtu.be" in youtube_url):
             logger.info(f"YouTube audio failed, trying SoundCloud fallback for '{fallback_query}'")
             sc_res = await self._download_with_ytdlp_api(f"scsearch1:{fallback_query}", user_dir)
             if sc_res.success:
                 return sc_res
 
+            logger.info(f"SoundCloud failed, trying alternative YouTube upload for '{fallback_query} audio'")
+            yt_alt = await self._download_with_ytdlp_api(f"ytsearch1:{fallback_query} audio", user_dir)
+            if yt_alt.success:
+                return yt_alt
+
         return res
 
     async def _download_with_pytubefix(self, youtube_url: str, user_dir: Path) -> AudioDownloadResult:
-        """Download audio stream via pytubefix and convert to MP3 with FFmpeg."""
+        """Download audio stream via pytubefix (preferring native m4a/mp4, converting webm to mp3)."""
         result = AudioDownloadResult()
         try:
             from pytubefix import YouTube
@@ -185,7 +192,12 @@ class YouTubeAudioDownloader:
             for client in ("ANDROID", "IOS", "WEB"):
                 try:
                     yt = YouTube(youtube_url, client=client)
-                    stream = yt.streams.get_audio_only()
+                    stream = (
+                        yt.streams.filter(only_audio=True, file_extension="mp4")
+                        .order_by("abr")
+                        .desc()
+                        .first()
+                    ) or yt.streams.get_audio_only()
                     if not stream:
                         continue
                     out_file = stream.download(output_path=str(user_dir), filename_prefix="ptf_")
@@ -196,12 +208,26 @@ class YouTubeAudioDownloader:
             raise last_err or RuntimeError("No audio stream found")
 
         try:
-            raw_path, title, author, duration = await asyncio.to_thread(_fetch)
+            raw_path, title, author, duration = await asyncio.wait_for(
+                asyncio.to_thread(_fetch), timeout=18
+            )
             if not raw_path.exists() or raw_path.stat().st_size == 0:
                 result.error = "pytubefix produced empty file"
                 return result
 
+            # Ensure Telegram send_audio compatible format (.mp3 or .m4a)
             final_path = raw_path
+            if raw_path.suffix.lower() == ".mp4":
+                m4a_path = raw_path.with_suffix(".m4a")
+                raw_path.rename(m4a_path)
+                final_path = m4a_path
+            elif raw_path.suffix.lower() not in (".mp3", ".m4a"):
+                mp3_path = raw_path.with_suffix(".mp3")
+                converted = await self._convert_to_mp3(raw_path, mp3_path)
+                if converted:
+                    await file_manager.cleanup_file(raw_path)
+                    final_path = mp3_path
+
             file_size = final_path.stat().st_size
             if file_size > 50 * 1024 * 1024:
                 result.error = "Audio file too large for Telegram."
@@ -258,6 +284,7 @@ class YouTubeAudioDownloader:
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
+            "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv"]}},
             "postprocessors": [{
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": "mp3",
@@ -272,7 +299,7 @@ class YouTubeAudioDownloader:
                 return ydl.extract_info(url_or_search, download=True)
 
         try:
-            info = await asyncio.to_thread(_do)
+            info = await asyncio.wait_for(asyncio.to_thread(_do), timeout=30)
             if not info:
                 result.error = "No info extracted."
                 return result
