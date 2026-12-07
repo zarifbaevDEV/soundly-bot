@@ -40,20 +40,28 @@ class YouTubeAudioDownloader:
     """Downloads audio from YouTube as MP3 using yt-dlp."""
 
     async def search_tracks(self, query: str, max_results: int = 5) -> List[YouTubeTrack]:
-        """Fast YouTube search for tracks matching the query."""
+        """Fast parallel SoundCloud + YouTube search for maximum download reliability on datacenter IPs."""
         fetch_count = max_results + 3
-        tracks = await self._search_source(f"ytsearch{fetch_count}:{query}", max_results)
+        sc_task = self._search_source(f"scsearch{fetch_count}:{query}", max_results)
+        yt_task = self._search_source(f"ytsearch{fetch_count}:{query}", max_results)
+        sc_tracks, yt_tracks = await asyncio.gather(sc_task, yt_task)
 
-        if not tracks and "audio" not in query.lower():
-            logger.info(f"Trying broader YouTube search for '{query} audio'...")
-            tracks = await self._search_source(f"ytsearch{fetch_count}:{query} audio", max_results)
+        # Prefer SoundCloud tracks first (never blocked by YouTube bot-check on Railway), then YouTube
+        combined: List[YouTubeTrack] = []
+        seen_urls: set[str] = set()
+        for tr in (sc_tracks[:3] + yt_tracks + sc_tracks[3:]):
+            if tr.url not in seen_urls:
+                seen_urls.add(tr.url)
+                combined.append(tr)
+                if len(combined) >= max_results:
+                    break
 
-        if not tracks:
-            logger.info(f"YouTube returned 0 tracks for '{query}', trying SoundCloud fallback...")
-            tracks = await self._search_source(f"scsearch{fetch_count}:{query}", max_results)
+        if not combined and "audio" not in query.lower():
+            logger.info(f"Trying broader search for '{query} audio'...")
+            combined = await self._search_source(f"ytsearch{fetch_count}:{query} audio", max_results)
 
-        logger.info(f"Music search '{query}': found {len(tracks)} tracks")
-        return tracks
+        logger.info(f"Music search '{query}': found {len(combined)} tracks (SC={len(sc_tracks)}, YT={len(yt_tracks)})")
+        return combined
 
     async def _search_source(self, search_expr: str, max_results: int) -> List[YouTubeTrack]:
         """Run fast in-process yt-dlp flat-playlist search."""
@@ -222,7 +230,7 @@ class YouTubeAudioDownloader:
 
         try:
             raw_path, title, author, duration = await asyncio.wait_for(
-                asyncio.to_thread(_fetch), timeout=7
+                asyncio.to_thread(_fetch), timeout=4
             )
             if not raw_path.exists() or raw_path.stat().st_size == 0:
                 result.error = "pytubefix produced empty file"
@@ -307,7 +315,7 @@ class YouTubeAudioDownloader:
                 return ydl.extract_info(url_or_search, download=True)
 
         try:
-            info = await asyncio.wait_for(asyncio.to_thread(_do), timeout=25)
+            info = await asyncio.wait_for(asyncio.to_thread(_do), timeout=14)
             if not info:
                 result.error = "No info extracted."
                 return result

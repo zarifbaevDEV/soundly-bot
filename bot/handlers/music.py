@@ -277,8 +277,9 @@ async def on_download_audio(callback: CallbackQuery) -> None:
 
     try:
         track_url = track.url or f"https://www.youtube.com/watch?v={track.id}"
+        fb_query = f"{track.artist} {track.title}" if track.artist and track.artist != "Unknown" else track.title
         result = await youtube_downloader.download_audio(
-            track_url, telegram_id, fallback_query=track.title,
+            track_url, telegram_id, fallback_query=fb_query,
         )
 
         if not result.success:
@@ -336,6 +337,9 @@ async def on_download_video_music(callback: CallbackQuery) -> None:
 
     try:
         yt_url = track.url or f"https://www.youtube.com/watch?v={track.id}"
+        if "soundcloud.com" in yt_url:
+            q = f"{track.artist} {track.title}" if track.artist and track.artist != "Unknown" else track.title
+            yt_url = f"ytsearch1:{q}"
         video_path = await youtube_downloader.download_video(yt_url, telegram_id)
 
         if not video_path or not video_path.exists():
