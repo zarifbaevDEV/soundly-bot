@@ -275,6 +275,7 @@ async def on_download_audio(callback: CallbackQuery) -> None:
     # Short status
     status_msg = await callback.message.answer(f"⬇️ {html.escape(track.title)}...")
 
+    result = None
     try:
         track_url = track.url or f"https://www.youtube.com/watch?v={track.id}"
         fb_query = f"{track.artist} {track.title}" if track.artist and track.artist != "Unknown" else track.title
@@ -307,7 +308,8 @@ async def on_download_audio(callback: CallbackQuery) -> None:
         except Exception:
             pass
     finally:
-        await file_manager.cleanup_user_files(telegram_id)
+        if result and result.file_path:
+            await file_manager._remove_directory(result.file_path.parent)
 
 
 # ============================================================

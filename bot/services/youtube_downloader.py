@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -109,6 +110,8 @@ class YouTubeAudioDownloader:
                     continue
 
                 track_url = data.get("webpage_url") or data.get("url") or f"https://www.youtube.com/watch?v={track_id}"
+                if "api.soundcloud.com" in track_url or "api-v2.soundcloud.com" in track_url:
+                    continue
                 track = YouTubeTrack(
                     id=track_id,
                     title=data.get("title") or "Unknown",
@@ -137,18 +140,6 @@ class YouTubeAudioDownloader:
             logger.error(f"Search error ({search_expr}): {e}")
             return []
 
-    async def download_audio(
-        self,
-        youtube_url: str,
-        user_id: int,
-        fallback_query: Optional[str] = None,
-    ) -> AudioDownloadResult:
-        """
-        Download audio from a YouTube (or SoundCloud) URL as MP3.
-
-        Uses pytubefix (SABR/PoToken-ready), yt-dlp Python API, and SoundCloud
-        search fallback so datacenter 403/bot-checks never block downloads.
-        """
     @staticmethod
     def _clean_query(query: str) -> str:
         """Normalize fancy Unicode and strip bracketed YouTube tags for cleaner fallback searches."""
@@ -169,31 +160,34 @@ class YouTubeAudioDownloader:
         """
         Download audio from a YouTube (or SoundCloud) URL as M4A/MP3.
 
-        Tries yt-dlp first (fast, ~1s), then pytubefix, then SoundCloud & alt YouTube upload.
+        Uses an isolated per-task temp directory so concurrent clicks never delete each other's files.
         """
         user_dir = file_manager.create_user_temp_dir(user_id)
+        task_dir = user_dir / uuid.uuid4().hex[:8]
+        task_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Try yt_dlp Python API first (fast 0.5-2s, avoids 7s pytubefix hang)
-        res = await self._download_with_ytdlp_api(youtube_url, user_dir)
+        # 1. Try yt_dlp Python API first (fast 0.5-2s, avoids pytubefix hang)
+        res = await self._download_with_ytdlp_api(youtube_url, task_dir)
         if res.success:
             return res
 
         # 2. If it's a YouTube URL, try pytubefix fallback
         if "youtube.com" in youtube_url or "youtu.be" in youtube_url:
-            res = await self._download_with_pytubefix(youtube_url, user_dir)
+            res = await self._download_with_pytubefix(youtube_url, task_dir)
             if res.success:
                 return res
 
-        # 3. If YouTube failed (e.g. bot check / region block), try SoundCloud & alternative YouTube upload
-        if fallback_query and ("youtube.com" in youtube_url or "youtu.be" in youtube_url):
+        # 3. Fallback: SoundCloud & alternative YouTube upload using cleaned query
+        if fallback_query:
             clean_q = self._clean_query(fallback_query)
-            logger.info(f"YouTube audio failed, trying SoundCloud fallback for '{clean_q}'")
-            sc_res = await self._download_with_ytdlp_api(f"scsearch1:{clean_q}", user_dir)
-            if sc_res.success:
-                return sc_res
+            if not youtube_url.startswith("scsearch"):
+                logger.info(f"Primary audio failed, trying SoundCloud fallback for '{clean_q}'")
+                sc_res = await self._download_with_ytdlp_api(f"scsearch1:{clean_q}", task_dir)
+                if sc_res.success:
+                    return sc_res
 
             logger.info(f"SoundCloud failed, trying alternative YouTube upload for '{clean_q} audio'")
-            yt_alt = await self._download_with_ytdlp_api(f"ytsearch1:{clean_q} audio", user_dir)
+            yt_alt = await self._download_with_ytdlp_api(f"ytsearch1:{clean_q} audio", task_dir)
             if yt_alt.success:
                 return yt_alt
 
