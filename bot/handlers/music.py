@@ -164,22 +164,36 @@ async def on_find_music(callback: CallbackQuery) -> None:
                 return
 
             recognition = await music_recognition.recognize(audio_path)
-            if not recognition.success and (dl.duration or 0) > 15:
+            audio_path_2 = None
+            if not recognition.success and (dl.duration or 0) >= 8:
                 audio_path_2 = await audio_extractor.extract_for_recognition(dl.file_path, user_dir, offset_ratio=0.55)
                 if audio_path_2:
                     rec2 = await music_recognition.recognize(audio_path_2)
                     if rec2.success:
                         recognition = rec2
 
-            # Try tempo-normalized audio if Shazam missed slowed/sped-up phonk or TikTok remixes
+            if not recognition.success and (dl.duration or 0) >= 20:
+                audio_path_3 = await audio_extractor.extract_for_recognition(dl.file_path, user_dir, offset_ratio=0.78)
+                if audio_path_3:
+                    rec3 = await music_recognition.recognize(audio_path_3)
+                    if rec3.success:
+                        recognition = rec3
+
+            # Try tempo-normalized audio for slowed/sped-up/phonk remixes
             if not recognition.success:
-                for tempo in (1.18, 0.85):
+                for tempo in (1.18, 0.85, 1.08):
                     adj_path = await audio_extractor.adjust_tempo(audio_path, tempo)
                     if adj_path:
                         rec_tempo = await music_recognition.recognize(adj_path)
                         if rec_tempo.success:
                             recognition = rec_tempo
                             break
+                if not recognition.success and audio_path_2:
+                    adj_path_2 = await audio_extractor.adjust_tempo(audio_path_2, 1.18)
+                    if adj_path_2:
+                        rec_tempo_2 = await music_recognition.recognize(adj_path_2)
+                        if rec_tempo_2.success:
+                            recognition = rec_tempo_2
 
             # Fallback to Instagram's own track/artist metadata if fingerprinting missed
             if not recognition.success and (dl.track or dl.artist):

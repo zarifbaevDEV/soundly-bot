@@ -141,28 +141,51 @@ class YouTubeAudioDownloader:
         Uses pytubefix (SABR/PoToken-ready), yt-dlp Python API, and SoundCloud
         search fallback so datacenter 403/bot-checks never block downloads.
         """
+    @staticmethod
+    def _clean_query(query: str) -> str:
+        """Normalize fancy Unicode and strip bracketed YouTube tags for cleaner fallback searches."""
+        import re
+        import unicodedata
+
+        q = unicodedata.normalize("NFKC", query or "")
+        q = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", q)
+        q = re.sub(r"\s+", " ", q).strip()
+        return q or (query or "").strip()
+
+    async def download_audio(
+        self,
+        youtube_url: str,
+        user_id: int,
+        fallback_query: Optional[str] = None,
+    ) -> AudioDownloadResult:
+        """
+        Download audio from a YouTube (or SoundCloud) URL as M4A/MP3.
+
+        Tries yt-dlp first (fast, ~1s), then pytubefix, then SoundCloud & alt YouTube upload.
+        """
         user_dir = file_manager.create_user_temp_dir(user_id)
 
-        # 1. If it's a YouTube URL, try pytubefix first (bypasses yt-dlp 403/SABR issues)
+        # 1. Try yt_dlp Python API first (fast 0.5-2s, avoids 7s pytubefix hang)
+        res = await self._download_with_ytdlp_api(youtube_url, user_dir)
+        if res.success:
+            return res
+
+        # 2. If it's a YouTube URL, try pytubefix fallback
         if "youtube.com" in youtube_url or "youtu.be" in youtube_url:
             res = await self._download_with_pytubefix(youtube_url, user_dir)
             if res.success:
                 return res
 
-        # 2. Try yt_dlp Python API (works for SoundCloud URLs and YouTube)
-        res = await self._download_with_ytdlp_api(youtube_url, user_dir)
-        if res.success:
-            return res
-
-        # 3. If YouTube failed (e.g. bot check / region block) and we have a query, try SoundCloud & alternative YouTube upload
+        # 3. If YouTube failed (e.g. bot check / region block), try SoundCloud & alternative YouTube upload
         if fallback_query and ("youtube.com" in youtube_url or "youtu.be" in youtube_url):
-            logger.info(f"YouTube audio failed, trying SoundCloud fallback for '{fallback_query}'")
-            sc_res = await self._download_with_ytdlp_api(f"scsearch1:{fallback_query}", user_dir)
+            clean_q = self._clean_query(fallback_query)
+            logger.info(f"YouTube audio failed, trying SoundCloud fallback for '{clean_q}'")
+            sc_res = await self._download_with_ytdlp_api(f"scsearch1:{clean_q}", user_dir)
             if sc_res.success:
                 return sc_res
 
-            logger.info(f"SoundCloud failed, trying alternative YouTube upload for '{fallback_query} audio'")
-            yt_alt = await self._download_with_ytdlp_api(f"ytsearch1:{fallback_query} audio", user_dir)
+            logger.info(f"SoundCloud failed, trying alternative YouTube upload for '{clean_q} audio'")
+            yt_alt = await self._download_with_ytdlp_api(f"ytsearch1:{clean_q} audio", user_dir)
             if yt_alt.success:
                 return yt_alt
 
