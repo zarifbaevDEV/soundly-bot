@@ -186,11 +186,19 @@ class YouTubeAudioDownloader:
                 if sc_res.success:
                     return sc_res
 
+                # Try shorter query (e.g., song title only without long artist list)
+                short_q = " ".join(clean_q.split()[:4])
+                if short_q and short_q != clean_q:
+                    sc_short = await self._download_with_ytdlp_api(f"scsearch1:{short_q}", task_dir)
+                    if sc_short.success:
+                        return sc_short
+
             logger.info(f"SoundCloud failed, trying alternative YouTube upload for '{clean_q} audio'")
             yt_alt = await self._download_with_ytdlp_api(f"ytsearch1:{clean_q} audio", task_dir)
             if yt_alt.success:
                 return yt_alt
 
+        await file_manager._remove_directory(task_dir)
         return res
 
     async def _download_with_pytubefix(self, youtube_url: str, user_dir: Path) -> AudioDownloadResult:
@@ -364,41 +372,17 @@ class YouTubeAudioDownloader:
             return result
 
     async def download_video(self, youtube_url: str, user_id: int) -> Optional[Path]:
-        """Download YouTube video (<= 720p, <= 50MB) via pytubefix with yt_dlp fallback."""
+        """Download YouTube video (<= 720p, <= 50MB) in an isolated task directory."""
         user_dir = file_manager.create_user_temp_dir(user_id)
+        task_dir = user_dir / uuid.uuid4().hex[:8]
+        task_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Try pytubefix progressive MP4 (fast, bypasses 403)
-        try:
-            from pytubefix import YouTube
-
-            def _fetch_ptf():
-                for client in ("ANDROID", "IOS", "WEB"):
-                    try:
-                        yt = YouTube(youtube_url, client=client)
-                        stream = (
-                            yt.streams.filter(progressive=True, file_extension="mp4")
-                            .order_by("resolution")
-                            .desc()
-                            .first()
-                        )
-                        if stream and (not stream.filesize or stream.filesize <= 50 * 1024 * 1024):
-                            return Path(stream.download(output_path=str(user_dir), filename_prefix="vid_"))
-                    except Exception:
-                        continue
-                return None
-
-            ptf_path = await asyncio.to_thread(_fetch_ptf)
-            if ptf_path and ptf_path.exists() and ptf_path.stat().st_size > 0:
-                return ptf_path
-        except Exception as e:
-            logger.warning(f"pytubefix video failed for {youtube_url}: {e}")
-
-        # 2. Fallback: yt_dlp Python API
+        # 1. Try yt_dlp Python API first (works for both URLs and ytsearch1:... queries)
         try:
             import yt_dlp
             from bot.services.audio_extractor import _get_ffmpeg
 
-            output_tpl = str(user_dir / "%(id)s.%(ext)s")
+            output_tpl = str(task_dir / "%(id)s.%(ext)s")
             ffmpeg_bin = _get_ffmpeg()
             ydl_opts = {
                 "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
@@ -408,17 +392,49 @@ class YouTubeAudioDownloader:
                 "no_warnings": True,
                 "noplaylist": True,
                 "max_filesize": 50 * 1024 * 1024,
+                "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv"]}},
             }
             if ffmpeg_bin and ffmpeg_bin != "ffmpeg":
                 ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_bin).parent)
 
-            await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(ydl_opts).extract_info(youtube_url, download=True))
-            for f in user_dir.iterdir():
-                if f.suffix in (".mp4", ".mkv", ".webm") and f.is_file() and f.stat().st_size > 0:
+            await asyncio.wait_for(
+                asyncio.to_thread(lambda: yt_dlp.YoutubeDL(ydl_opts).extract_info(youtube_url, download=True)),
+                timeout=35,
+            )
+            for f in task_dir.iterdir():
+                if f.suffix.lower() in (".mp4", ".mkv", ".webm") and f.is_file() and f.stat().st_size > 0:
                     return f
         except Exception as e:
-            logger.warning(f"yt_dlp video fallback failed for {youtube_url}: {e}")
+            logger.warning(f"yt_dlp video failed for {youtube_url}: {e}")
 
+        # 2. Fallback: pytubefix progressive MP4 (only for direct YouTube URLs)
+        if not youtube_url.startswith("ytsearch"):
+            try:
+                from pytubefix import YouTube
+
+                def _fetch_ptf():
+                    for client in ("ANDROID", "IOS"):
+                        try:
+                            yt = YouTube(youtube_url, client=client)
+                            stream = (
+                                yt.streams.filter(progressive=True, file_extension="mp4")
+                                .order_by("resolution")
+                                .desc()
+                                .first()
+                            )
+                            if stream and (not stream.filesize or stream.filesize <= 50 * 1024 * 1024):
+                                return Path(stream.download(output_path=str(task_dir), filename_prefix="vid_"))
+                        except Exception:
+                            continue
+                    return None
+
+                ptf_path = await asyncio.wait_for(asyncio.to_thread(_fetch_ptf), timeout=12)
+                if ptf_path and ptf_path.exists() and ptf_path.stat().st_size > 0:
+                    return ptf_path
+            except Exception as e:
+                logger.warning(f"pytubefix video fallback failed for {youtube_url}: {e}")
+
+        await file_manager._remove_directory(task_dir)
         return None
 
     @staticmethod

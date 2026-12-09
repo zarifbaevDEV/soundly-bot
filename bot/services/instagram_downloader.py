@@ -198,21 +198,89 @@ class InstagramDownloader:
 
         return (url, False)
 
+    async def _probe_video_meta(self, video_path: Path) -> tuple[Optional[int], Optional[int], Optional[int]]:
+        """Read exact width, height (accounting for rotation), and duration via ffprobe."""
+        import json as _json
+        from bot.services.audio_extractor import _get_ffprobe
+
+        cmd = [
+            _get_ffprobe(),
+            "-v", "quiet",
+            "-print_format", "json",
+            "-show_streams",
+            "-show_format",
+            str(video_path),
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+            if proc.returncode != 0 or not stdout:
+                return None, None, None
+            data = _json.loads(stdout.decode("utf-8", errors="replace"))
+            width = height = duration = None
+            for stream in data.get("streams", []):
+                if stream.get("codec_type") == "video":
+                    w = int(stream.get("width") or 0)
+                    h = int(stream.get("height") or 0)
+                    rot = 0
+                    tags = stream.get("tags") or {}
+                    if tags.get("rotate"):
+                        try:
+                            rot = abs(int(float(tags["rotate"])))
+                        except ValueError:
+                            pass
+                    for sd in stream.get("side_data_list", []):
+                        if sd.get("rotation") is not None:
+                            try:
+                                rot = abs(int(float(sd["rotation"])))
+                            except ValueError:
+                                pass
+                    if rot in (90, 270):
+                        w, h = h, w
+                    if w > 0 and h > 0:
+                        width, height = w, h
+                    break
+            dur_raw = (data.get("format") or {}).get("duration")
+            if dur_raw:
+                try:
+                    duration = max(1, int(round(float(dur_raw))))
+                except ValueError:
+                    pass
+            return width, height, duration
+        except Exception as e:
+            logger.debug(f"ffprobe metadata skipped for {video_path.name}: {e}")
+            return None, None, None
+
     async def _download_with_ytdlp(self, url: str, user_id: int) -> DownloadResult:
         """Download using yt_dlp Python API in a thread."""
+        import shutil
         import yt_dlp
+        from bot.services.audio_extractor import _get_ffmpeg
 
         result = DownloadResult()
         user_dir = file_manager.create_user_temp_dir(user_id)
         output_template = str(user_dir / "%(id)s.%(ext)s")
+        ffmpeg_bin = _get_ffmpeg()
+        has_ffmpeg = bool(ffmpeg_bin and (shutil.which(ffmpeg_bin) or Path(ffmpeg_bin).exists()))
 
         ydl_opts = {
-            "format": "best",
+            "format": (
+                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+                if has_ffmpeg
+                else "best[ext=mp4]/best"
+            ),
+            "merge_output_format": "mp4",
             "outtmpl": output_template,
             "quiet": True,
             "no_warnings": True,
             "max_filesize": config.file_limit.max_video_size_bytes,
         }
+        if has_ffmpeg and ffmpeg_bin != "ffmpeg":
+            ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_bin).parent)
         if self._proxy_url:
             ydl_opts["proxy"] = self._proxy_url
 
@@ -246,19 +314,21 @@ class InstagramDownloader:
                 await file_manager.cleanup_file(downloaded_file)
                 return result
 
+            probe_w, probe_h, probe_dur = await self._probe_video_meta(downloaded_file)
+
             result.success = True
             result.file_path = downloaded_file
             result.title = info.get("title", "")
             result.track = info.get("track")
             result.artist = info.get("artist")
-            result.duration = info.get("duration")
-            result.width = info.get("width")
-            result.height = info.get("height")
+            result.duration = probe_dur or (int(info["duration"]) if info.get("duration") else None)
+            result.width = probe_w or info.get("width")
+            result.height = probe_h or info.get("height")
             result.filesize = file_size
 
             logger.info(
                 f"Downloaded Instagram video via yt-dlp: {downloaded_file.name}, "
-                f"size={file_size}, duration={result.duration}"
+                f"size={file_size}, {result.width}x{result.height}, duration={result.duration}"
             )
             return result
 

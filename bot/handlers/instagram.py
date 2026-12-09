@@ -77,6 +77,10 @@ async def handle_text_message(message: Message) -> None:
         )
         return
 
+    # Ignore unknown slash commands so they aren't searched as song names
+    if text.startswith("/"):
+        return
+
     # Don't treat unrecognized URLs as song names
     if text.startswith(("http://", "https://", "www.")):
         await message.answer(t("invalid_link", lang))

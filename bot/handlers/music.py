@@ -337,6 +337,7 @@ async def on_download_video_music(callback: CallbackQuery) -> None:
 
     status_msg = await callback.message.answer(f"⬇️ {html.escape(track.title)}...")
 
+    video_path = None
     try:
         yt_url = track.url or f"https://www.youtube.com/watch?v={track.id}"
         if "soundcloud.com" in yt_url:
@@ -370,7 +371,8 @@ async def on_download_video_music(callback: CallbackQuery) -> None:
         except Exception:
             pass
     finally:
-        await file_manager.cleanup_user_files(telegram_id)
+        if video_path:
+            await file_manager._remove_directory(video_path.parent)
 
 
 @router.callback_query(F.data == "retry")
